@@ -29,6 +29,38 @@ except ImportError:
 
 MAX_POINTS = 150_000
 MAX_STEPS = 3000
+DEFAULT_INFERRED_DEPTH_FALLBACK = "median_measured_nonroad"
+
+
+def inferred_depth_fallback(manifest):
+    """Resolve the optional policy without accepting truthy or misspelled values."""
+    policy = manifest.get("inferred_depth_fallback", DEFAULT_INFERRED_DEPTH_FALLBACK)
+    if not isinstance(policy, str) or policy not in (DEFAULT_INFERRED_DEPTH_FALLBACK, "disabled"):
+        raise ValueError("inferred_depth_fallback must be 'median_measured_nonroad' or 'disabled'")
+    return policy
+
+
+def seed_depth_plan(manifest, train, priors, near):
+    """CPU-only policy and effective depths shared by validation and training.
+
+    Disabled inference leaves supported composite-depth candidates untouched.
+    The legacy fallback needs at least 100 allowed measured nonroad/nonsky pixels
+    beyond the renderer near plane. No holdout data participates.
+    """
+    policy = inferred_depth_fallback(manifest)
+    fallback = [0.] * len(train)
+    if policy == DEFAULT_INFERRED_DEPTH_FALLBACK:
+        for i, view in enumerate(train):
+            measured = ((priors["component"][i] == 0) & view["allow"] & ~priors["road"][i]
+                        & ~priors["sky"][i] & (priors["depth"][i] > near))
+            if measured.sum() >= 100:
+                fallback[i] = float(np.median(priors["depth"][i][measured]))
+    rule = ("composite observed-surface depth only; inferred nonroad depths disabled"
+            if policy == "disabled" else
+            "composite observed-surface depth first; offsupport nonroad/non-sky only may use fixed median initial measured in-view depth; no arbitrary road depth")
+    return dict(inferred_depth_fallback=policy,
+                inferred_nonroad_depth_enabled=policy != "disabled",
+                seed_depth_rule=rule, fallback_depths_model_units=fallback)
 
 
 def _scale_ceilings(value):
@@ -115,6 +147,7 @@ def preflight_scale_bounds(seeds, train, ceilings=None):
 def load_bundle(path):
     path = private_path(path)
     manifest, seeds, views = prepare(path, max_splats=MAX_POINTS)
+    inferred_depth_fallback(manifest)
     train = [v for v in views if v["split"] == "train"]
     root = path.parent
     origin_path = _asset(root, manifest.get("seed_origins"), "seed origins")
@@ -165,6 +198,8 @@ def run(path, source, output, *, steps=100, allow_mps=False):
     scale_plan = manifest["_resolved_scale_bounds"]
     if scale_plan is None:
         scale_plan = preflight_scale_bounds(seeds, train)
+    depth_plan = seed_depth_plan(manifest, train, priors, scale_plan["near_model_units"])
+    fallback = depth_plan["fallback_depths_model_units"]
     source = source_checkout(source)
     out = private_path(output)
     if out.exists():
@@ -204,11 +239,6 @@ def run(path, source, output, *, steps=100, allow_mps=False):
         cameras[view["id"]] = Camera(gpu(R), gpu(-R @ C), K[0, 0], K[1, 1], K[0, 2], K[1, 2], w, h)
         Ks[view["id"]] = K
     centers = np.asarray([v["world_from_camera"][:3, 3] for v in train])
-    fallback = []
-    for i, view in enumerate(train):
-        measured = ((priors["component"][i] == 0) & view["allow"] & ~priors["road"][i]
-                    & ~priors["sky"][i] & (priors["depth"][i] > near))
-        fallback.append(float(np.median(priors["depth"][i][measured])) if measured.sum() >= 100 else 0.)
 
     model = GaussianModel(**{key: gpu(value) for key, value in seeds.items()}, sh_degree=0)
     def optimizer(m):
@@ -225,8 +255,7 @@ def run(path, source, output, *, steps=100, allow_mps=False):
                     eps2d=.18, **scale_plan, growth_stop_step=2000, seed_interval=20,
                     seed_max_per_call=750, densify_interval=100, densify_first=100,
                     no_generated_teacher_pixels=True, cameras_fixed=True, holdout_checkpoint_selection=False,
-                    seed_depth_rule="composite observed-surface depth first; offsupport nonroad/non-sky only may use fixed median initial measured in-view depth; no arbitrary road depth",
-                    fallback_depths_model_units=fallback,
+                    **depth_plan,
                     origins={0:"measured initialization",1:"estimated plane initialization",2:"composite-depth seed",3:"inferred nonroad-depth seed"},
                     geometry_status="all optimized or new geometry is estimated, not measured-unchanged")
     save_json(out / "plan.json", settings)
@@ -338,6 +367,8 @@ def run(path, source, output, *, steps=100, allow_mps=False):
                     (1-seeded_aux.final_T).cpu().numpy(), seed_view["allow"], priors["depth"][j],
                     priors["component"][j], priors["road"][j], priors["sky"][j],
                     max_count=min(750,MAX_POINTS-state.model.num_points),rng=rng,near=near,fallback_depth=fallback[j])
+                if not depth_plan["inferred_nonroad_depth_enabled"] and np.any(kind == 3):
+                    raise RuntimeError("inferred nonroad seed proposed while depth fallback is disabled")
                 k = len(y)
                 if k:
                     xyz = unproject_pixels(y,x,z,Ks[seed_view["id"]],seed_view["world_from_camera"])
@@ -384,7 +415,9 @@ def run(path, source, output, *, steps=100, allow_mps=False):
         before=before,after=after,history=history,events=events,
         displacement=ledger.diagnostics(physical["means"]),depth_change=depth_change,
         geometry_optimized=True,cameras_optimized=False,heldouts_used_for_training_or_selection=False,
-        all_static_pixels_scored=True,settings=settings)
+        all_static_pixels_scored=True,
+        inferred_nonroad_seed_count=sum(event.get("inferred_nonroad", 0) for event in events),
+        settings=settings)
     save_json(out/"report.json",report)
     return report
 
@@ -400,9 +433,14 @@ def main():
     parser.add_argument("--allow-mps",action="store_true")
     args=parser.parse_args()
     if args.validate_only:
-        _,seeds,kinds,views,train,priors=load_bundle(args.manifest)
+        manifest,seeds,kinds,views,train,priors=load_bundle(args.manifest)
+        scale_plan = manifest["_resolved_scale_bounds"]
+        if scale_plan is None:
+            scale_plan = preflight_scale_bounds(seeds, train)
+        depth_plan = seed_depth_plan(manifest, train, priors, scale_plan["near_model_units"])
         print(json.dumps(dict(valid=True,initial_points=len(kinds),measured_origins=int((kinds==0).sum()),
-            plane_origins=int((kinds==1).sum()),train_views=len(train),holdout_views=len(views)-len(train))))
+            plane_origins=int((kinds==1).sum()),train_views=len(train),holdout_views=len(views)-len(train),
+            **depth_plan)))
         return
     if not args.source or not args.output or not args.allow_mps:
         parser.error("training needs --source, --output, and --allow-mps")

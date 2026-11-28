@@ -38,6 +38,33 @@ Supply depth priors from the declared training geometry, with source identities
 and coordinate conventions independently checked. Integer OpenCV pixels are
 converted consistently to the renderer's half-integer sample convention.
 
+### Optional inferred-depth fallback policy
+
+Set the private manifest field `"inferred_depth_fallback": "disabled"` to seed
+new points only where a positive composite depth prior already exists. Every
+per-view fallback depth becomes zero; missing-depth non-road pixels cannot
+produce inferred-depth seeds. Supported measured-surroundings and estimated-plane
+seeds remain eligible, and full-static loss masks still include uncovered pixels.
+This option does not freeze geometry or prevent splitting, cloning, or movement
+of existing points; optimized geometry remains estimated.
+
+Omitting the field, or setting it to `"median_measured_nonroad"`, preserves the
+existing behavior: a training view may use the fixed median of at least 100 allowed,
+measured, non-road, non-sky depth-prior pixels beyond the near plane. No holdout
+depth contributes. Unknown road and sky pixels never receive this fallback.
+Only those two string values are accepted; null, booleans and misspellings fail
+CPU validation.
+
+`--validate-only` resolves and reports the effective policy and per-training-view
+fallback depths using the same CPU calculation as fitting, including the derived
+near plane. This also checks the existing seed-spacing/visibility prerequisites
+before importing PyTorch or MetalSplat. `plan.json` and `report.json.settings`
+record that policy, its depth rule and effective depths. `report.json` additionally
+records `inferred_nonroad_seed_count` (new seeds added, excluding later clones),
+while seed events and lineage retain the origin of each proposal. Disabled
+inference fails closed if a kind 3 inferred
+proposal ever reaches the training loop.
+
 ### Optional scale ceilings for longer paths
 
 Without `scale_bounds`, the existing formulas are unchanged: the split threshold
@@ -99,7 +126,8 @@ The loss scores every allowed static RGB pixel, including uncovered background.
 It uses degree-zero color and fixed camera poses/intrinsics. Densification uses
 the pinned implementation's optimizer-state migration. Seed candidates must be
 allowed, non-sky, poorly covered training pixels with sufficient RGB residual.
-Composite depth has priority. An explicitly labelled inferred seed may use a
+Composite depth has priority. Unless the optional fallback is disabled, an
+explicitly labelled inferred seed may use a
 fixed median of initial measured non-road depths for that training view when
 depth is absent. Unknown road pixels never receive this fallback. Inferred
 depth remains an assumption that subsequent views must test.
