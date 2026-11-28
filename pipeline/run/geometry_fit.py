@@ -7,6 +7,7 @@ No vehicle rig, generated teacher image, telemetry, or metric scale is assumed.
 import argparse
 import json
 import math
+import numbers
 import os
 from pathlib import Path
 import sys
@@ -28,6 +29,87 @@ except ImportError:
 
 MAX_POINTS = 150_000
 MAX_STEPS = 3000
+
+
+def _scale_ceilings(value):
+    names = {"split_sigma_ceiling_model_units", "max_sigma_ceiling_model_units"}
+    if not isinstance(value, dict) or set(value) != names:
+        raise ValueError("scale_bounds must contain exactly split_sigma_ceiling_model_units and max_sigma_ceiling_model_units")
+    result = {}
+    for key, number in value.items():
+        if (isinstance(number, (bool, np.bool_)) or not isinstance(number, numbers.Real)
+                or not math.isfinite(number) or number <= 0):
+            raise ValueError("scale_bounds ceilings must be positive finite numbers in model units")
+        result[key] = float(number)
+    if result["split_sigma_ceiling_model_units"] >= result["max_sigma_ceiling_model_units"]:
+        raise ValueError("split sigma ceiling must be smaller than maximum sigma ceiling")
+    return result
+
+
+def resolve_scale_bounds(spacing, extent, seed_scales, ceilings=None):
+    """Resolve optional sigma ceilings without changing the legacy defaults.
+
+    Explicit ceilings constrain every Gaussian axis, not a radius in pixels.
+    They never increase a default or silently shrink an oversized initialization.
+    """
+    for name, number in (("spacing", spacing), ("extent", extent)):
+        if (isinstance(number, (bool, np.bool_)) or not isinstance(number, numbers.Real)
+                or not math.isfinite(number) or number <= 0):
+            raise ValueError(f"{name} must be finite and positive")
+    scales = np.asarray(seed_scales)
+    if (scales.ndim != 2 or scales.shape[1] != 3 or len(scales) == 0
+            or scales.dtype.kind not in "fiu" or not np.isfinite(scales).all()
+            or np.any(scales <= 0)):
+        raise ValueError("seed scales must be a finite positive N by 3 array")
+    default_split = max(.01 * extent, spacing)
+    default_max = max(.1 * extent, float(np.quantile(scales.max(1), .99)) * 2)
+    minimum = spacing * .01
+    split, maximum = default_split, default_max
+    declared = None if ceilings is None else _scale_ceilings(ceilings)
+    if declared is not None:
+        split = min(split, declared["split_sigma_ceiling_model_units"])
+        maximum = min(maximum, declared["max_sigma_ceiling_model_units"])
+        if not minimum < split < maximum:
+            raise ValueError("explicit scale bounds require minimum sigma < effective split sigma < effective maximum sigma")
+        # Seeds are normalized to float32 by the bundle loader. A decimal
+        # ceiling must tolerate that representation, but not a larger footprint.
+        tolerance = 4 * np.finfo(np.float32).eps * maximum
+        if float(scales.max()) > maximum + tolerance:
+            raise ValueError("initial seed sigma exceeds the effective maximum scale bound")
+    return dict(minimum_scale_model_units=float(minimum),
+                default_split_scale_model_units=float(default_split),
+                default_max_scale_model_units=float(default_max),
+                split_scale_model_units=float(split), max_scale_model_units=float(maximum),
+                scale_bound_ceilings=declared)
+
+
+def preflight_scale_bounds(seeds, train, ceilings=None):
+    """Compute the existing scale statistics from training geometry on CPU."""
+    from scipy.spatial import cKDTree
+
+    spacing = float(np.median(cKDTree(seeds["means"]).query(seeds["means"], k=2, workers=2)[0][:, 1]))
+    if not math.isfinite(spacing) or spacing <= 0:
+        raise ValueError("seed nearest-neighbor spacing must be positive")
+    depth_pool = []
+    for view in train:
+        K = camera_intrinsics(view["K"], view["pixel_center"])
+        T = view["world_from_camera"]
+        h, w = view["allow"].shape
+        p = (seeds["means"] - T[:3, 3]) @ T[:3, :3]
+        good = p[:, 2] > 0
+        uv = p[:, :2] / np.maximum(p[:, 2:], np.finfo(float).tiny)
+        uv = uv * [K[0, 0], K[1, 1]] + K[:2, 2]
+        good &= (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
+        depth_pool.append(p[good, 2])
+    positive = np.concatenate(depth_pool)
+    if not len(positive):
+        raise ValueError("initial seeds are invisible to all training cameras")
+    depth_reference = float(np.median(positive))
+    centers = np.asarray([v["world_from_camera"][:3, 3] for v in train])
+    extent = max(float(np.linalg.norm(centers - centers.mean(0), axis=1).max()), depth_reference * .05)
+    return dict(resolve_scale_bounds(spacing, extent, seeds["scales"], ceilings),
+                spacing_model_units=spacing, depth_reference_model_units=depth_reference,
+                near_model_units=depth_reference * .005, extent_model_units=extent)
 
 
 def load_bundle(path):
@@ -57,7 +139,13 @@ def load_bundle(path):
         raise ValueError("invalid depth or semantic priors")
     if np.any((priors["depth"] > 0) != (priors["component"] >= 0)):
         raise ValueError("positive depth and known component support must agree")
-    manifest = dict(manifest, prior_path=prior_path, origin_path=origin_path)
+    scale_plan = None
+    if "scale_bounds" in manifest:
+        ceilings = _scale_ceilings(manifest["scale_bounds"])
+        scale_plan = preflight_scale_bounds(seeds, train, ceilings)
+    # Never trust a caller-supplied value under this derived metadata key.
+    manifest = dict(manifest, prior_path=prior_path, origin_path=origin_path,
+                    _resolved_scale_bounds=scale_plan)
     return manifest, seeds, kinds, views, train, priors
 
 
@@ -74,6 +162,9 @@ def run(path, source, output, *, steps=100, allow_mps=False):
     if isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= MAX_STEPS:
         raise ValueError("steps must be between 1 and 3000")
     manifest, seeds, kinds, views, train, priors = load_bundle(path)
+    scale_plan = manifest["_resolved_scale_bounds"]
+    if scale_plan is None:
+        scale_plan = preflight_scale_bounds(seeds, train)
     source = source_checkout(source)
     out = private_path(output)
     if out.exists():
@@ -83,7 +174,6 @@ def run(path, source, output, *, steps=100, allow_mps=False):
     sys.path.insert(0, str(source / "src"))
     import torch
     import metalsplat
-    from scipy.spatial import cKDTree
     from scipy.spatial.transform import Rotation
     from metalsplat import Camera, GaussianModel, render, save_ply
     from metalsplat.optim import SparseAdam
@@ -99,11 +189,13 @@ def run(path, source, output, *, steps=100, allow_mps=False):
     def gpu(value):
         return torch.as_tensor(np.ascontiguousarray(value), dtype=torch.float32, device="mps")
 
-    spacing = float(np.median(cKDTree(seeds["means"]).query(seeds["means"], k=2, workers=2)[0][:, 1]))
-    if not math.isfinite(spacing) or spacing <= 0:
-        raise ValueError("seed nearest-neighbor spacing must be positive")
+    spacing = scale_plan["spacing_model_units"]
+    depth_reference = scale_plan["depth_reference_model_units"]
+    near = scale_plan["near_model_units"]
+    split_scale = scale_plan["split_scale_model_units"]
+    max_scale = scale_plan["max_scale_model_units"]
+    min_scale = scale_plan["minimum_scale_model_units"]
     cameras, Ks = {}, {}
-    depth_pool = []
     for view in views:
         K = camera_intrinsics(view["K"], view["pixel_center"])
         T = view["world_from_camera"]
@@ -111,23 +203,7 @@ def run(path, source, output, *, steps=100, allow_mps=False):
         h, w = view["allow"].shape
         cameras[view["id"]] = Camera(gpu(R), gpu(-R @ C), K[0, 0], K[1, 1], K[0, 2], K[1, 2], w, h)
         Ks[view["id"]] = K
-        if view["split"] == "train":
-            p = (seeds["means"] - C) @ T[:3, :3]
-            good = p[:, 2] > 0
-            uv = p[:, :2] / np.maximum(p[:, 2:], np.finfo(float).tiny)
-            uv = uv * [K[0, 0], K[1, 1]] + K[:2, 2]
-            good &= (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
-            depth_pool.append(p[good, 2])
-    positive = np.concatenate(depth_pool)
-    if not len(positive):
-        raise ValueError("initial seeds are invisible to all training cameras")
-    depth_reference = float(np.median(positive))
-    near = depth_reference * .005
     centers = np.asarray([v["world_from_camera"][:3, 3] for v in train])
-    extent = max(float(np.linalg.norm(centers - centers.mean(0), axis=1).max()), depth_reference * .05)
-    split_scale = max(.01 * extent, spacing)
-    max_scale = max(.1 * extent, float(np.quantile(seeds["scales"].max(1), .99)) * 2)
-    min_scale = spacing * .01
     fallback = []
     for i, view in enumerate(train):
         measured = ((priors["component"][i] == 0) & view["allow"] & ~priors["road"][i]
@@ -146,8 +222,7 @@ def run(path, source, output, *, steps=100, allow_mps=False):
     background = gpu([22/255, 26/255, 30/255])
     settings = dict(steps=steps, maximum_points=MAX_POINTS, deterministic_seed=17, sh_degree=0,
                     loss="L1 over every allowed static RGB pixel, including holes", antialias=False,
-                    eps2d=.18, near_model_units=near, spacing_model_units=spacing, max_scale_model_units=max_scale,
-                    minimum_scale_model_units=min_scale, growth_stop_step=2000, seed_interval=20,
+                    eps2d=.18, **scale_plan, growth_stop_step=2000, seed_interval=20,
                     seed_max_per_call=750, densify_interval=100, densify_first=100,
                     no_generated_teacher_pixels=True, cameras_fixed=True, holdout_checkpoint_selection=False,
                     seed_depth_rule="composite observed-surface depth first; offsupport nonroad/non-sky only may use fixed median initial measured in-view depth; no arbitrary road depth",

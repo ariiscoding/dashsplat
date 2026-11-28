@@ -3,6 +3,8 @@
 import copy
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -10,7 +12,7 @@ import numpy as np
 from PIL import Image
 
 from pipeline.run.fitting_contract import FORMAT, camera_intrinsics
-from pipeline.run.geometry_fit import load_bundle, unproject_pixels
+from pipeline.run.geometry_fit import load_bundle, preflight_scale_bounds, resolve_scale_bounds, unproject_pixels
 
 
 def fixture(root):
@@ -48,6 +50,100 @@ def fixture(root):
 
 
 class GeometryFitTests(unittest.TestCase):
+    def test_absent_scale_option_preserves_legacy_formulas_and_acceptance(self):
+        scales = np.array([[.02, .03, .04], [.07, .08, .09]])
+        for spacing, extent in ((.01, 2.), (.5, .1)):
+            result = resolve_scale_bounds(spacing, extent, scales)
+            self.assertEqual(result["minimum_scale_model_units"], spacing * .01)
+            self.assertEqual(result["split_scale_model_units"], max(.01 * extent, spacing))
+            self.assertEqual(result["max_scale_model_units"], max(.1 * extent, float(np.quantile(scales.max(1), .99)) * 2))
+            self.assertIsNone(result["scale_bound_ceilings"])
+        # The second legacy case has split > maximum. Explicit-contract
+        # coherence checks must not retrospectively reject absent options.
+        self.assertGreater(result["split_scale_model_units"], result["max_scale_model_units"])
+
+    def test_explicit_ceilings_prevent_whole_path_growth_and_never_raise_defaults(self):
+        scales = np.array([[.05, .08, .1], [.04, .07, .1]])
+        ceilings = dict(split_sigma_ceiling_model_units=.02, max_sigma_ceiling_model_units=.2)
+        near = resolve_scale_bounds(.02, 1., scales, ceilings)
+        far = resolve_scale_bounds(.02, 20., scales, ceilings)
+        for key in ("minimum_scale_model_units", "split_scale_model_units", "max_scale_model_units"):
+            self.assertEqual(near[key], far[key])
+        self.assertGreater(far["default_split_scale_model_units"], near["default_split_scale_model_units"])
+        self.assertGreater(far["default_max_scale_model_units"], near["default_max_scale_model_units"])
+        loose = resolve_scale_bounds(.02, 1., scales,
+            dict(split_sigma_ceiling_model_units=10., max_sigma_ceiling_model_units=20.))
+        self.assertEqual(loose["split_scale_model_units"], near["default_split_scale_model_units"])
+        self.assertEqual(loose["max_scale_model_units"], near["default_max_scale_model_units"])
+
+    def test_explicit_scale_contract_rejects_invalid_or_incoherent_bounds_and_large_seeds(self):
+        good = dict(split_sigma_ceiling_model_units=.02, max_sigma_ceiling_model_units=.2)
+        scales = np.full((2, 3), .1)
+        invalid = [{}, [], {"max_sigma_ceiling_model_units": .2}, dict(good, typo=.1)]
+        invalid += [dict(good, max_sigma_ceiling_model_units=value)
+                    for value in (True, 0, -1, float("inf"), float("nan"), ".2")]
+        invalid += [dict(good, split_sigma_ceiling_model_units=.2),
+                    dict(good, split_sigma_ceiling_model_units=.0001)]
+        for config in invalid:
+            with self.subTest(config=config), self.assertRaises(ValueError):
+                resolve_scale_bounds(.02, 1., scales, config)
+        with self.assertRaisesRegex(ValueError, "effective split"):
+            resolve_scale_bounds(.2, .1, np.full((2, 3), .01), good)
+        with self.assertRaisesRegex(ValueError, "initial seed sigma"):
+            resolve_scale_bounds(.02, 1., np.array([[.01, .02, .21]]), good)
+        # Decimal contract values tolerate only float32 representation noise.
+        tight = dict(good, max_sigma_ceiling_model_units=.1)
+        resolve_scale_bounds(.02, 1., np.full((2, 3), .1, np.float32), tight)
+        with self.assertRaisesRegex(ValueError, "initial seed sigma"):
+            resolve_scale_bounds(.02, 1., np.full((2, 3), .1001, np.float32), tight)
+
+    def test_scale_preflight_uses_only_train_geometry_and_validates_before_gpu(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path, document, _, _ = fixture(root)
+            _, seeds, _, views, train, _ = load_bundle(path)
+            expected = preflight_scale_bounds(seeds, train)
+            # An unrelated heldout camera must not alter any scale statistic.
+            document["views"][2]["world_from_camera"][0][3] = 100000.
+            path.write_text(json.dumps(document))
+            _, seeds, _, _, train, _ = load_bundle(path)
+            self.assertEqual(preflight_scale_bounds(seeds, train), expected)
+            document["scale_bounds"] = dict(split_sigma_ceiling_model_units=.1,
+                                             max_sigma_ceiling_model_units=.4)
+            document["_resolved_scale_bounds"] = {"max_scale_model_units": 100000.}
+            path.write_text(json.dumps(document))
+            manifest, _, _, _, _, _ = load_bundle(path)
+            resolved = manifest["_resolved_scale_bounds"]
+            self.assertEqual(resolved["split_scale_model_units"], .1)
+            self.assertLessEqual(resolved["max_scale_model_units"], .4)
+            self.assertEqual(resolved["scale_bound_ceilings"], document["scale_bounds"])
+            document["scale_bounds"]["max_sigma_ceiling_model_units"] = .15
+            path.write_text(json.dumps(document))
+            with self.assertRaisesRegex(ValueError, "initial seed sigma"):
+                load_bundle(path)
+            document["scale_bounds"] = None
+            path.write_text(json.dumps(document))
+            with self.assertRaisesRegex(ValueError, "scale_bounds"):
+                load_bundle(path)
+
+    def test_validate_only_entrypoint_enforces_explicit_scale_contract(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path, document, _, _ = fixture(root)
+            document["scale_bounds"] = dict(split_sigma_ceiling_model_units=.1,
+                                             max_sigma_ceiling_model_units=.4)
+            path.write_text(json.dumps(document))
+            command = [sys.executable, str(Path(__file__).with_name("geometry_fit.py")),
+                       "--manifest", str(path), "--validate-only"]
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(json.loads(result.stdout)["valid"])
+            document["scale_bounds"]["max_sigma_ceiling_model_units"] = .15
+            path.write_text(json.dumps(document))
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("initial seed sigma exceeds", result.stderr)
+
     def test_unprojection_closes_nonidentity_pose_and_integer_pixel_convention(self):
         # Composition of proper rotations, with no SciPy or renderer dependency.
         az, el = .42, -.31

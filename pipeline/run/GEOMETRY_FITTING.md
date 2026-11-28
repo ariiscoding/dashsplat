@@ -38,6 +38,36 @@ Supply depth priors from the declared training geometry, with source identities
 and coordinate conventions independently checked. Integer OpenCV pixels are
 converted consistently to the renderer's half-integer sample convention.
 
+### Optional scale ceilings for longer paths
+
+Without `scale_bounds`, the existing formulas are unchanged: the split threshold
+is `max(0.01 * camera_extent, median_seed_spacing)` and the maximum axis sigma
+is `max(0.1 * camera_extent, 2 * p99_initial_max_axis_sigma)`. A longer camera path
+can increase both without providing more local surface support.
+
+An optional private manifest object `scale_bounds` must contain both numeric
+fields `split_sigma_ceiling_model_units` and `max_sigma_ceiling_model_units`.
+Each must be finite and positive, and the split ceiling must be smaller than
+the maximum ceiling. Effective thresholds are the smaller of the existing
+default and the respective ceiling. They must satisfy
+`minimum_sigma < effective_split_sigma < effective_maximum_sigma`.
+Every initial seed axis must fit under the effective maximum (allowing only
+float32 rounding tolerance); an oversized initialization fails CPU validation
+instead of being silently clipped. These stricter checks apply only when the
+option is present. The effective maximum also bounds optimized axes and new
+seed footprints. Point and step caps remain 150,000 and 3,000.
+
+Declare ceilings using only local training geometry before fitting; do not
+choose them from holdout scores or images. One possible documented policy uses
+local camera windows and supported seed spacing/footprints rather than the full
+path radius. This is a chosen bound, not a geometric accuracy guarantee. Values
+from an earlier run are reusable only when its coordinate scale matches the
+new bundle. Keep all derived values and their provenance outside this repository.
+`plan.json` records the default, declared, and effective split/maximum values.
+`--validate-only` checks explicit ceilings on CPU, using SciPy for seed spacing;
+`preflight_scale_bounds(seeds, train, ceilings)` exposes the same calculation
+without importing PyTorch or MetalSplat.
+
 ## Run and evaluate
 
 CPU-only validation imports neither PyTorch nor MetalSplat:
