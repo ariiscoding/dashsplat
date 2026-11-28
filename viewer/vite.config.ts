@@ -25,16 +25,18 @@ function listScenes() {
       const mapPath = path.join(SCENES, d.name, "map.json");
       let tiles = 0;
       let splats = 0;
+      let surface = false;
       if (existsSync(mapPath)) {
         try {
           const m = JSON.parse(readFileSync(mapPath, "utf8"));
           tiles = m.tiles?.length ?? 0;
           splats = (m.tiles ?? []).reduce((a: number, t: { count?: number }) => a + (t.count ?? 0), 0);
+          surface = !!m.surface?.file;
         } catch {
           /* unreadable map.json: listed without tiles */
         }
       }
-      return { name: d.name, url: `/scenes/${d.name}/`, hasMap: tiles > 0, tiles, splats };
+      return { name: d.name, url: `/scenes/${d.name}/`, hasMap: tiles > 0 || surface, tiles, splats };
     });
 }
 

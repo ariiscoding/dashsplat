@@ -41,12 +41,42 @@ it leaves that server alone and chooses another port. Add `--no-open` to print t
 The loopback URL works only in a browser on the computer running the viewer. Opening it on a phone,
 another computer, or a remote browser does not connect to this Mac.
 
+To record a short clip for playback on a phone, use the current local viewer URL:
+
+```sh
+python3 ../tools/capture_preview.py 'http://127.0.0.1:8090/?scene=my-scene' \
+  --out /private/local/preview.mp4 --start 0 --duration 6 --view orbit
+```
+
+The recorder opens its own headless Chrome session through Playwright CLI (`npx`), steps the viewer's
+capture clock, waits for geometry to finish loading and rendering (including splat sorting), and encodes with local FFmpeg.
+It requires Chrome, `npx`, `ffmpeg` and `ffprobe`; defaults are 960×540 at 15 fps. `--view chase` follows
+the recorded camera path; `--view orbit` sweeps around it, or use `--freeze-time` to orbit one instant.
+`--view map` records the top view. Output must be outside the checkout and must not already exist.
+The MP4 uses H.264, `yuv420p` and fast-start metadata; its sidecar records the capture settings.
+No files are uploaded. HUD, ego model and path graphics are hidden, and external network requests are blocked.
+Successful encoding does not validate the reconstruction. A scene marked failed requires `--diagnostic`,
+which puts a diagnostic watermark on every frame; such clips are for local debugging.
+
 A `map.json` with `"kind": "sparse-preview"` displays triangulated feature points as a diagnostic
 geometry preview. It uses the scene's reconstructed camera path for navigation and playback. It does
 not substitute the default Model 3 rig, display an ego vehicle, infer a road surface, or show the
 synthetic vehicle-state HUD. Free camera, map and orbit controls remain available; the camera-rig view is
 disabled. `pipeline/run/sparse_export.py` writes this format and a `provenance.json` describing lens
 coverage, scale and limitations. This sparse point display is not a trained Gaussian-splat reconstruction.
+
+An observed triangle surface can instead be selected with this `map.json` field:
+
+```json
+"surface": { "file": "surface.ply", "format": "ply", "colorSpace": "srgb" }
+```
+
+The PLY must contain triangle faces and sRGB vertex colors, in exactly the same display coordinates as
+`drive.json`; no camera or scale transform is inferred. `surface` takes precedence over splat tiles and
+enables the same experimental geometry mode. It uses opaque, double-sided, unlit triangles with source
+colors, without synthetic ground, a vehicle rig, or image overlays. The local scene-relative asset is
+required; external URLs and redirects are rejected. Missing or malformed surfaces display an error.
+Mesh loading, orbiting and successful recording do not validate the estimated depth, poses or hidden surfaces.
 
 The default scene is the newest `stitched-opt-vN`, its movers edition when there is one (`stitched-opt-v5-movers-v1`),
 with the textured ground on and photo layers off, starting at 109 s; then the newest `*live*` scene that has tiles,

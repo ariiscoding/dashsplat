@@ -175,3 +175,34 @@ the actual render from its corresponding camera and from the intended chase
 view. Require a recognizable stretch of road and coherent surrounding features.
 Point counts, low fitting error, successful tile loads and working controls are
 not a substitute for this check. Keep comparisons and their images private.
+
+## Optional multiview depth surface samples
+
+`depth_preview.py` is a model-independent exporter for predictions made locally.
+It does not download models, run inference, or certify camera calibration. The
+input NPZ contains `images` (uint8 RGB, N×H×W×3), camera-z `depth`, `confidence`
+and boolean `mask` (N×H×W), `intrinsics` (N×3×3), `world_from_camera` (N×4×4,
+OpenCV camera-to-world axes), and increasing `timestamps` (N). Images and depth
+share the same pixel grid, using integer OpenCV pixel centres.
+
+```sh
+"$RS_INSTALL/.venv/bin/python" -m pipeline.run.depth_preview \
+  --prediction "$RS_INSTALL/prediction.npz" \
+  --out "$RS_INSTALL/scene/depth-attempt-1"
+```
+
+The exporter checks depth agreement, round-trip reprojection and ray parallax
+against other views before retaining estimated surface samples. It removes depth
+discontinuities, preserves a local tangent plane for each Gaussian sample, and
+records the display resampling used after voxel thinning. These are untrained
+surface samples. Correlated model errors can survive every check. Scale remains
+an unverified model estimate; the path follows the reconstructed camera and does
+not establish a vehicle axle or mounting geometry. Side-camera path heading
+follows travel direction, including heading carried through stopped intervals.
+
+Output must be outside this checkout and is always labelled unvalidated. A
+surface export, like the sparse and stereo exports, needs source and novel-view
+visual comparison before it is useful. A separately reconstructed observed
+triangle mesh may instead be selected with the viewer's `map.surface` contract;
+see [viewer documentation](../../viewer/README.md). Local MP4 capture is available
+through `tools/capture_preview.py`, and does not itself validate the geometry.

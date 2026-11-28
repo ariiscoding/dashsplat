@@ -6,6 +6,7 @@ import * as THREE from "three";
 import { ExtSplats, SplatMesh } from "@sparkjsdev/spark";
 import TileWorker from "./tileWorker?worker";
 import type { GroundFilter, TileRequest, TileResult } from "./tileWorker";
+import type { SurfaceSpec } from "./surface";
 import { makeTileUniforms, makeTimeModifier, makeTimeTexture, TIME_TEX_WIDTH, type SplatGlobals, type TileUniforms } from "../render/splatShader";
 
 export type MapTile = {
@@ -19,7 +20,7 @@ export type MapTile = {
   t_max: number;
 };
 export type ReconstructionQuality = { status: "failed" | "unvalidated"; reasons?: string[] };
-export type MapJson = { kind?: "sparse-preview"; quality?: ReconstructionQuality; t_end?: number; tiles: MapTile[]; sky?: string | null; environment?: string | null };
+export type MapJson = { kind?: "sparse-preview"; quality?: ReconstructionQuality; surface?: SurfaceSpec; t_end?: number; tiles: MapTile[]; sky?: string | null; environment?: string | null };
 /** optional compact cache written by tools/build-tile-cache.ts */
 export type RsbIndex = { v: number; tiles: Record<string, { file: string; bytes: number; count?: number }> };
 

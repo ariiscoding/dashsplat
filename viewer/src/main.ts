@@ -4,6 +4,7 @@ import { SparkRenderer, isMobile } from "@sparkjsdev/spark";
 import { Drive, loadDrive, type DriveState } from "./scene/drive";
 import { cameraGeometry, CAMERA_LABELS, defaultRig, type CamGeom, type RigJson } from "./scene/rig";
 import { TileManager, type MapTile, type MapJson, type RsbIndex } from "./scene/tiles";
+import { ObservedSurface } from "./scene/surface";
 import { ObjectManager, type ObjectsJson } from "./scene/objects";
 import { SplatGlobals, gradeColour, type ViewMode } from "./render/splatShader";
 import { Apron } from "./render/apron";
@@ -83,6 +84,9 @@ class App {
   private sceneKey = "";
   private drive?: Drive;
   private tiles?: TileManager;
+  private surface?: ObservedSurface;
+  private surfaceLoading = false;
+  private surfaceError: string | null = null;
   private objects?: ObjectManager;
   private gen?: Generative;
   /** the textured ground (ground/ground.json), and whether it is shown (?ground=0 or the menu for the splat ground) */
@@ -441,7 +445,7 @@ class App {
       loadDrive(base + "drive.json").catch((e): Drive | null => { console.error(e); return null; }),
       fetchJson<MapJson>(base + "map.json"),
     ]);
-    const sparsePreview = map?.kind === "sparse-preview";
+    const sparsePreview = map?.kind === "sparse-preview" || !!map?.surface;
     const rig = sparsePreview ? null : await fetchJson<RigJson>(base + "rig.json");
     // compact tile cache (tools/build-tile-cache.ts), only worth probing when there are tiles; it also records
     // whether the scene has objects.json, which saves a 404 on scenes without movers
@@ -463,6 +467,13 @@ class App {
     // tear down the previous scene
     this.tiles?.dispose();
     if (this.tiles) this.scene.remove(this.tiles.group);
+    if (this.surface) {
+      this.scene.remove(this.surface.mesh);
+      this.surface.dispose();
+      this.surface = undefined;
+    }
+    this.surfaceLoading = !!map?.surface;
+    this.surfaceError = null;
     this.objects?.clearShadows();
     this.objects?.dispose();
     if (this.objects) this.scene.remove(this.objects.group, this.objects.vehicles);
@@ -501,7 +512,7 @@ class App {
     this.scene.add(this.path.ribbon, this.path.chevrons, this.path.route);
     this.hud.setDrive(drive, turns, speedLimits(drive));
     const at = (p?: string | null) => (p ? new URL(p, new URL(base, location.href)).href : null);
-    await this.sky.loadPanorama(at(map?.sky), at(map?.environment));
+    await this.sky.loadPanorama(sparsePreview ? null : at(map?.sky), sparsePreview ? null : at(map?.environment));
     this.envKey = "";
     // white balance for the Natural grade: from the tile cache, from an earlier visit, or estimated live
     this.sceneKey = `${base}:${map?.tiles?.reduce((a, t) => a + t.count, 0) ?? 0}`;
@@ -510,7 +521,9 @@ class App {
     this.G.grade2.value.set(GRADE2[0], GRADE2[1], GRADE2[2], GRADE2[3]);
     this.applyWhiteBalance();
     this.groundFilterOn = false;
-    if (map && map.tiles?.length) {
+    // An explicit triangle surface is the selected representation. Rendering its
+    // source splats over it would add transparency and z-fighting to the test.
+    if (map && !map.surface && map.tiles?.length) {
       this.tiles = new TileManager(base, map, this.G, {
         workers: MOBILE ? 2 : 3,
         maxSplats: MOBILE ? 1_800_000 : 6_000_000,
@@ -522,7 +535,23 @@ class App {
       this.hud.setStatus("");
     } else {
       this.tiles = undefined;
-      this.hud.setStatus("This scene has no splat tiles yet");
+      this.hud.setStatus(map?.surface ? "Loading observed surface…" : "This scene has no splat tiles yet");
+    }
+    if (map?.surface) {
+      try {
+        const surface = await ObservedSurface.load(map.surface, base);
+        if (token !== this.lastSceneLoad) {
+          surface.dispose();
+          return;
+        }
+        this.surface = surface;
+        this.scene.add(surface.mesh);
+      } catch (error) {
+        if (token !== this.lastSceneLoad) return;
+        this.surfaceError = error instanceof Error ? error.message : "Surface could not be loaded";
+        console.error("Observed surface:", this.surfaceError);
+      }
+      this.surfaceLoading = false;
     }
     if (objectsJson?.objects?.length) {
       this.objects = new ObjectManager(base, objectsJson, this.G);
@@ -1008,17 +1037,20 @@ class App {
       this.hud.update(st);
       const ts = this.tiles?.stats;
       const busy = ts && ts.loading + ts.queued > 0;
-      if (busy) this.hud.setStatus(`Loading ${ts.loading + ts.queued} tile${ts.loading + ts.queued > 1 ? "s" : ""}`);
+      if (this.surfaceError) this.hud.setStatus(`Surface unavailable: ${this.surfaceError}`);
+      else if (this.surfaceLoading) this.hud.setStatus("Loading observed surface…");
+      else if (busy) this.hud.setStatus(`Loading ${ts.loading + ts.queued} tile${ts.loading + ts.queued > 1 ? "s" : ""}`);
       else if (this.mode === "generative" && this.gen && !this.gen.ranges.some(([a, b]) => this.T >= a && this.T <= b))
         this.hud.setStatus(`Generated video: ${this.gen.ranges.map(([a, b]) => `${fmtT(a)}–${fmtT(b)}`).join(", ")}`);
       else if (this.mode === "generative" && this.gen?.predicted && this.gen.clip && !this.gen.hasMask) this.hud.setStatus("This clip has no provenance mask");
-      else this.hud.setStatus(this.sparsePreview ? "Sparse geometry preview · experimental camera poses" : "");
+      else this.hud.setStatus(this.surface ? "Observed surface preview · experimental camera poses" : this.sparsePreview ? "Sparse geometry preview · experimental camera poses" : "");
       if (this.hud.statsVisible) {
         const s = this.tiles?.stats;
         this.hud.setStats(
           `fps      ${this.fps}  (${this.frameMs.toFixed(1)} ms)\n` +
           `res      ${this.renderer.domElement.width}x${this.renderer.domElement.height} @${this.scale.toFixed(2)}\n` +
           `splats   ${(this.spark.activeSplats / 1e3).toFixed(0)}k drawn\n` +
+          (this.surface ? `surface  ${this.surface.triangles.toLocaleString()} triangles\n` : "") +
           `         ${((s?.splatsLoaded ?? 0) / 1e6).toFixed(2)}M loaded\n` +
           `tiles    ${s?.loaded ?? 0}/${s?.total ?? 0}  +${(s?.loading ?? 0) + (s?.queued ?? 0)}\n` +
           `movers   ${this.objects?.loaded ?? 0}/${this.objects?.count ?? 0}\n` +
@@ -1126,8 +1158,10 @@ class App {
       kit: !this.objects || !!this.vehicleKit,
       gen,
       env: this.envPending,
+      surface: this.surfaceLoading,
+      surfaceError: this.surfaceError,
       // no splats drawn (the director's atlas look): nothing to sort
-      splats: !this.director?.has("atlas"),
+      splats: !!this.tiles && !this.director?.has("atlas"),
     };
   }
 
@@ -1142,6 +1176,9 @@ class App {
       loaded: this.tiles?.stats.splatsLoaded ?? 0,
       tiles: this.tiles?.stats.loaded ?? 0,
       pending: (this.tiles?.stats.loading ?? 0) + (this.tiles?.stats.queued ?? 0),
+      surface: { loading: this.surfaceLoading, error: this.surfaceError,
+        triangles: this.surface?.triangles ?? 0, vertices: this.surface?.vertices ?? 0,
+        renderedFrames: this.surface?.renderedFrames ?? 0 },
       T: this.T,
       fog: this.fogColor.getHexString(),
       wb: this.wb?.gains.map((v) => +v.toFixed(3)),

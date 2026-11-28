@@ -79,11 +79,11 @@ def launch(scenes, scene, port=8090, at=0, mode="stitched", open_browser=True):
     for name in ("map.json", "drive.json"):
         expected[prefix + name] = (root / name).read_bytes()
     manifest = json.loads(expected[prefix + "map.json"])
-    if not manifest.get("tiles"):
-        raise ValueError("selected scene has no geometry tiles")
-    # Check one real tile as well as both manifests. This catches an incomplete
+    if not manifest.get("tiles") and not manifest.get("surface"):
+        raise ValueError("selected scene has no geometry")
+    # Check the surface or one real tile as well as both manifests. This catches an incomplete
     # copy and an accidental server root that only exposes scene metadata.
-    tile = manifest["tiles"][0]["file"]
+    tile = manifest["surface"]["file"] if manifest.get("surface") else manifest["tiles"][0]["file"]
     tile_path = (root / tile).resolve(strict=True)
     if root not in tile_path.parents:
         raise ValueError("tile resolves outside the selected scene")
