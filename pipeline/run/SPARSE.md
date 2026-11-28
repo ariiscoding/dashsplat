@@ -11,6 +11,21 @@ not complete the production calibration, road, depth, masks or splat-fit stages.
 In particular, the exported camera path is not a vehicle axle pose. A low fitting
 error or participation by all six cameras is not held-out calibration validation.
 
+`quality.py` now rejects obvious geometric failures before export: recovered
+camera mounts that rotate or translate relative to one another, camera paths
+that require incompatible scales against speed telemetry, and large joint
+trajectory-shape/height disagreement. It needs at least eight synchronized
+frames for a rigid-pair check. The generic thresholds are documented in
+`quality.THRESHOLDS`; they are diagnostic bounds, not factory specifications.
+Missing evidence or absence of detected failure is always **unvalidated**,
+never a validated result. A single camera cannot establish a six-camera rig.
+
+Failed geometry is blocked by default. `--diagnostic` on the sparse, export, or
+stereo command permits an explicitly failed inspection artifact. The summary
+status and reasons appear in `map.json`; full local audit evidence remains in
+`provenance.json`. Stereo rechecks relative camera poses and inherits an earlier
+failure. Disparity consistency cannot repair an invalid camera solution.
+
 ## Keep the data outside the checkout
 
 Use an explicitly private, local directory that is not cloud-synced. The pipeline
@@ -147,3 +162,16 @@ surfaces; moving objects and repeated patterns may still be incorrect. Its scale
 inherits the unvalidated sparse-camera solution. The viewer retains its sparse
 preview label and omissions; the output is a filtered point cloud, with no fitted
 surfaces, independent calibration validation, or generative filling.
+
+Do not assume the default 1 Hz SfM selection is suitable for nearby road stereo.
+The closest recoverable depth is approximately focal length in pixels times
+camera separation divided by the maximum disparity. Large camera separation can
+exclude the road near the vehicle even while distant points pass every stereo
+consistency check. Use closer native frames with independently estimated poses;
+interpolating unverified poses does not solve this problem.
+
+Before treating a window as a useful preview, compare a source photograph with
+the actual render from its corresponding camera and from the intended chase
+view. Require a recognizable stretch of road and coherent surrounding features.
+Point counts, low fitting error, successful tile loads and working controls are
+not a substitute for this check. Keep comparisons and their images private.

@@ -11,6 +11,7 @@ import type { Overlay } from "../render/generative";
 import type { PhotoSwitches } from "../render/photo";
 import { PAINTS } from "../render/car";
 import { icons } from "./icons";
+import type { ReconstructionQuality } from "../scene/tiles";
 
 export type SceneEntry = { name: string; url: string; hasMap: boolean; tiles: number; splats: number };
 export type StreetEntry = { kind: "turn" | "end" | "start"; s: number; lat: number; lon: number; road: string; city: string };
@@ -102,6 +103,10 @@ export class Hud {
   private legend = el("div", "legend card");
   private stats = el("div", "stats");
   private loading = el("div", "loading");
+  private qualityPanel = el("aside", "quality-panel");
+  private qualityTitle = el("strong", "quality-title");
+  private qualityDetail = el("p", "quality-detail");
+  private reconstructionFailed = false;
   private drive?: Drive;
   private turns: Turn[] = [];
   private limits?: Uint8Array;
@@ -222,7 +227,9 @@ export class Hud {
       <div class="lg-labels"><span>Seen now</span><span>10 s</span><span>1 min+</span><span class="lg-pred-l">Predicted</span></div>
       <div class="lg-note">Outlines show what the six cameras see right now. Predicted: never seen, inferred from continuity or motion</div>`;
 
-    r.append(tl, nav, tc, tr, bl, media, trip, this.menu, this.legend, this.stats, this.loading);
+    this.qualityPanel.append(this.qualityTitle, this.qualityDetail);
+    this.qualityPanel.hidden = true;
+    r.append(tl, nav, tc, tr, bl, media, trip, this.menu, this.legend, this.stats, this.loading, this.qualityPanel);
     this.setupTrack();
     this.stats.hidden = true;
     this.legend.hidden = true;
@@ -244,7 +251,9 @@ export class Hud {
 
   private renderTitles() {
     const label = this.mode === "live" && /stitch/i.test(this.sceneName) ? "Stitched" : MODE_LABEL[this.mode];
-    this.mTitle.textContent = `${this.sparsePreview ? "Sparse geometry" : this.city || "Drive"} · ${label}`;
+    this.mTitle.textContent = this.sparsePreview
+      ? this.reconstructionFailed ? "Failed reconstruction · diagnostic" : "Point-cloud diagnostic"
+      : `${this.city || "Drive"} · ${label}`;
     this.mSub.innerHTML = `<span class="m-dot"></span><span>${this.sceneName.toUpperCase()}</span>`;
   }
 
@@ -459,6 +468,20 @@ export class Hud {
     this.camBtn.style.display = on ? "none" : "";
     this.nightBtn.style.display = on ? "none" : "";
     this.renderMenu();
+    this.renderTitles();
+  }
+
+  setReconstructionQuality(quality?: ReconstructionQuality) {
+    this.qualityPanel.hidden = !this.sparsePreview;
+    this.reconstructionFailed = this.sparsePreview && quality?.status === "failed";
+    this.qualityPanel.classList.toggle("failed", this.reconstructionFailed);
+    this.qualityPanel.setAttribute("role", this.reconstructionFailed ? "alert" : "status");
+    this.qualityTitle.textContent = this.reconstructionFailed
+      ? "Reconstruction failed geometry checks"
+      : "Diagnostic point cloud — not a validated reconstruction";
+    this.qualityDetail.textContent = this.reconstructionFailed
+      ? (quality?.reasons?.slice(0, 2).join(" ") || "The estimated cameras and geometry are inconsistent.") + " This view is retained for diagnosis."
+      : "Road shape, camera calibration and scene accuracy remain unverified. Gaps and misplaced points may be present.";
     this.renderTitles();
   }
   setLoading(text: string | null) {

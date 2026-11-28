@@ -30,6 +30,17 @@ npm run build
 RS_SCENES=/private/local/scenes npm run preview -- --host 127.0.0.1 --port 8090
 ```
 
+On macOS, the reusable launcher verifies the selected scene and built viewer before opening a browser:
+
+```sh
+python3 ../tools/open_preview.py --scenes /private/local/scenes --scene my-scene --time 5
+```
+
+It reuses a matching server, or starts one on loopback; if another server occupies the preferred port,
+it leaves that server alone and chooses another port. Add `--no-open` to print the verified URL.
+The loopback URL works only in a browser on the computer running the viewer. Opening it on a phone,
+another computer, or a remote browser does not connect to this Mac.
+
 A `map.json` with `"kind": "sparse-preview"` displays triangulated feature points as a diagnostic
 geometry preview. It uses the scene's reconstructed camera path for navigation and playback. It does
 not substitute the default Model 3 rig, display an ego vehicle, infer a road surface, or show the

@@ -131,6 +131,7 @@ def main():
     parser.add_argument("--width", type=int, default=1000)
     parser.add_argument("--threads", type=int, default=6)
     parser.add_argument("--max-seconds", type=int, default=900)
+    parser.add_argument("--diagnostic", action="store_true", help="retain explicitly flagged geometry after failed quality checks")
     args = parser.parse_args()
     if (not all(math.isfinite(v) for v in [*args.window, args.hz])
             or args.window[0] >= args.window[1] or args.hz <= 0
@@ -148,7 +149,7 @@ def main():
         from .sparse_export import export_scene
     else:
         from sparse_export import export_scene
-    report["export"] = export_scene(model, drive, times, scene)
+    report["export"] = export_scene(model, drive, times, scene, diagnostic=args.diagnostic)
     (work / "reconstruction-report.json").write_text(json.dumps(report, indent=2))
     # Detailed report is local: do not print coordinates, camera parameters or photos.
     print("Sparse preview exported. Detailed reconstruction report remains in the private workspace.")

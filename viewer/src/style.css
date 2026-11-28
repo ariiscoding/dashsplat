@@ -24,6 +24,11 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 
 .hud { position: absolute; inset: 0; pointer-events: none; font-weight: 650; }
 .hud > * { pointer-events: auto; }
+.quality-panel { position: absolute; top: 20px; left: 20px; max-width: min(460px, calc(100vw - 40px)); padding: 16px 18px; border: 1px solid #b48b43; border-radius: 10px; background: rgba(25, 29, 36, 0.94); color: #f5e6c7; font-size: 14px; line-height: 1.45; }
+.quality-panel[hidden] { display: none; }
+.quality-panel.failed { border-color: #da7667; color: #ffddd7; }
+.quality-title { display: block; font-size: 16px; }
+.quality-detail { margin: 7px 0 0; font-weight: 450; }
 /* A sparse camera reconstruction does not establish vehicle state, road surfaces,
    weather, battery, navigation or a factory rig. Keep its playback controls. */
 .hud.sparse-preview > .tl,

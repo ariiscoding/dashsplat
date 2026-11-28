@@ -68,6 +68,22 @@ class SparseExportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside the source checkout"):
             export_scene(None, self.drive, {}, link / "private-scene")
 
+    def test_failed_mount_geometry_requires_explicit_diagnostic_export(self):
+        for i in range(10):
+            ref = self.images[i]
+            name = f"left_pillar/{i:06d}.jpg"
+            center = np.asarray([8.0 * i, 1, 2])
+            self.images[10 + i] = SimpleNamespace(name=name, has_pose=True,
+                projection_center=lambda p=center: p, cam_from_world=ref.cam_from_world)
+            self.times[name] = float(2 * i)
+        out = self.root / "failed-scene"
+        with self.assertRaisesRegex(ValueError, "quality checks failed"):
+            export_scene(self.reconstruction, self.drive, self.times, out)
+        self.assertFalse(out.exists())
+        report = export_scene(self.reconstruction, self.drive, self.times, out, diagnostic=True)
+        self.assertEqual(report["quality"]["status"], "failed")
+        self.assertEqual(json.loads((out / "map.json").read_text())["quality"]["status"], "failed")
+
 
 if __name__ == "__main__":
     unittest.main()

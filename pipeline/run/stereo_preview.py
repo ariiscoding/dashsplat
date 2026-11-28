@@ -17,8 +17,10 @@ from scipy.spatial import cKDTree
 
 try:
     from .sparse_export import _write_json, _write_ply
+    from .quality import audit_reconstruction, quality_summary
 except ImportError:
     from sparse_export import _write_json, _write_ply
+    from quality import audit_reconstruction, quality_summary
 
 
 def similarity(source, target):
@@ -112,7 +114,7 @@ def stereo_pair(a, b, camera, image_root, metric_scale):
         median_lr_error_px=float(np.median(errors)) if len(errors) else None)
 
 
-def run(model_dir, images, sparse_scene, output, camera_name="left_pillar"):
+def run(model_dir, images, sparse_scene, output, camera_name="left_pillar", diagnostic=False):
     output = Path(output).expanduser().resolve()
     checkout = Path(__file__).resolve().parents[2]
     if output == checkout or checkout in output.parents:
@@ -130,6 +132,17 @@ def run(model_dir, images, sparse_scene, output, camera_name="left_pillar"):
     path = np.column_stack([drive[k] for k in ["x", "y", "z"]])
     if len(frames) != len(path):
         raise ValueError("reference scene camera path does not match the reconstruction")
+    clocks = {Path(im.name).name: t for im, t in zip(frames, drive["t"])}
+    image_times = {im.name: clocks[Path(im.name).name] for im in model.images.values()
+                   if Path(im.name).name in clocks}
+    quality = audit_reconstruction(model, image_times)
+    inherited = provenance.get("quality", {"status": "unvalidated", "reasons": []})
+    quality["source_audit"] = inherited
+    quality["reasons"] = list(dict.fromkeys(inherited["reasons"] + quality["reasons"]))
+    if inherited["status"] == "failed" or quality["reasons"]:
+        quality["status"] = "failed"
+    if quality["status"] == "failed" and not diagnostic:
+        raise ValueError("stereo source camera geometry failed quality checks; use --diagnostic only to inspect rejected geometry")
     rotate, scale, offset, residual = similarity([im.projection_center() for im in frames], path)
     if residual > 1e-5 or not np.isfinite(scale) or scale <= 0:
         raise ValueError("reference scene does not share the fitted reconstruction geometry")
@@ -171,8 +184,10 @@ def run(model_dir, images, sparse_scene, output, camera_name="left_pillar"):
         tiles.append(dict(id=name, file=file, kind="static", layer="experimental-stereo",
             count=len(pts), bbox=np.r_[pts.min(0), pts.max(0)].tolist(),
             t_min=0, t_max=drive["duration"]))
-    _write_json(output / "map.json", dict(kind="sparse-preview", t_end=drive["duration"], tiles=tiles))
-    summary = dict(provenance, representation="filtered temporal stereo points from experimental SfM poses",
+    _write_json(output / "map.json", dict(kind="sparse-preview", quality=quality_summary(quality),
+                                        t_end=drive["duration"], tiles=tiles))
+    summary = dict(provenance, quality=quality,
+        representation="filtered temporal stereo points from experimental SfM poses",
         stereo_camera=camera_name, points=len(xyz), tiles=len(tiles), stereo_pairs=report,
         limitations=provenance["limitations"] + ["Temporal stereo assumes static surfaces; moving objects and repeated patterns can remain wrong", "No independent geometric accuracy validation"])
     _write_json(output / "provenance.json", summary)
@@ -186,6 +201,7 @@ if __name__ == "__main__":
     parser.add_argument("--sparse-scene", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--camera", default="left_pillar")
+    parser.add_argument("--diagnostic", action="store_true", help="export failed geometry with explicit quality flags")
     a = parser.parse_args()
     os.umask(0o077)
-    print(json.dumps(run(a.model, a.images, a.sparse_scene, a.out, a.camera)))
+    print(json.dumps(run(a.model, a.images, a.sparse_scene, a.out, a.camera, diagnostic=a.diagnostic)))

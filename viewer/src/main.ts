@@ -486,6 +486,7 @@ class App {
     this.drive = drive;
     this.sparsePreview = sparsePreview;
     this.hud.setSparsePreview(this.sparsePreview);
+    this.hud.setReconstructionQuality(map?.quality);
     // A sparse reconstruction has camera poses, but no validated vehicle rig.
     // In particular, never silently draw the default Model 3 camera placements.
     const rigJson = this.sparsePreview ? { cameras: {} } : rig ?? defaultRig();

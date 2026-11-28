@@ -14,6 +14,11 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial import cKDTree
 
+try:
+    from .quality import audit_reconstruction, quality_summary
+except ImportError:
+    from quality import audit_reconstruction, quality_summary
+
 
 def _write_json(path, value):
     path.write_text(json.dumps(value, allow_nan=False, indent=2))
@@ -39,7 +44,7 @@ def _write_ply(path, xyz, rgb, sigma):
     path.chmod(0o600)
 
 
-def export_scene(reconstruction, drive_dir, image_times, output_dir):
+def export_scene(reconstruction, drive_dir, image_times, output_dir, diagnostic=False):
     """Return a summary; image_times maps COLMAP image names to front-clock seconds.
 
     Camera folders must have their native camera names, e.g. front/000001.jpg.
@@ -55,6 +60,10 @@ def export_scene(reconstruction, drive_dir, image_times, output_dir):
     if isinstance(reconstruction, (str, Path)):
         import pycolmap
         reconstruction = pycolmap.Reconstruction(str(reconstruction))
+    quality = audit_reconstruction(reconstruction, image_times, Path(drive_dir) / "timeline.npz")
+    if quality["status"] == "failed" and not diagnostic:
+        raise ValueError("reconstruction quality checks failed; use --diagnostic only to inspect rejected geometry: "
+                         + "; ".join(quality["reasons"]))
     images = [im for im in reconstruction.images.values()
               if im.has_pose and im.name in image_times]
     counts = Counter(Path(im.name).parts[0] for im in images)
@@ -167,6 +176,7 @@ def export_scene(reconstruction, drive_dir, image_times, output_dir):
                           count=len(points), bbox=np.r_[points.min(0), points.max(0)].tolist(),
                           t_min=0, t_max=float(time[-1])))
     summary = dict(kind="sparse-preview", reference_camera=reference,
+                   quality=quality,
                    registered_images_by_camera=dict(counts), reference_frames=len(frames),
                    duration_s=float(time[-1]), points=len(xyz), tiles=len(tiles),
                    scale_status=scale_status, scale_ratio_dispersion=scale_dispersion,
@@ -178,7 +188,8 @@ def export_scene(reconstruction, drive_dir, image_times, output_dir):
                                 "No held-out rig validation or rolling-shutter correction",
                                 "Moving objects may leave reconstruction outliers"])
     _write_json(out / "provenance.json", summary)
-    _write_json(out / "map.json", dict(kind="sparse-preview", t_end=float(time[-1]), tiles=tiles))
+    _write_json(out / "map.json", dict(kind="sparse-preview", quality=quality_summary(quality),
+                                      t_end=float(time[-1]), tiles=tiles))
     return summary
 
 
@@ -189,7 +200,8 @@ if __name__ == "__main__":
     parser.add_argument("--drive", required=True)
     parser.add_argument("--image-times", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--diagnostic", action="store_true", help="export failed geometry with explicit quality flags")
     args = parser.parse_args()
     result = export_scene(args.reconstruction, args.drive,
-                          json.loads(Path(args.image_times).read_text()), args.out)
+                          json.loads(Path(args.image_times).read_text()), args.out, diagnostic=args.diagnostic)
     print(json.dumps(result, indent=2))
