@@ -8,11 +8,18 @@ from align import align
 
 def run(step):
     s = Scene("scale")
+    if len({s.fr[i]["seg"] for i in np.flatnonzero(s.valid)}) != 1:
+        raise ValueError("blind scale validation requires one contiguous configured visual_scale window")
     s.w = W / f"scale-{step}"
     s.w.mkdir(exist_ok=True)
-    s.cam = np.load(W / "all/result.npz")["cam"].copy()
+    source = np.load(W / "all/result.npz")
+    if str(source["config_sha256"]) != s.config.sha256:
+        raise ValueError("frozen calibration belongs to a different configuration")
+    s.cam = source["cam"].copy()
     ix = np.flatnonzero(s.valid)
     ts = np.array([s.fr[k]["t"] for k in ix])
+    if len(ts) < 3 or not np.all(np.diff(ts) > 0):
+        raise ValueError("blind scale validation needs at least three increasing native keyframe times")
     s.base[:] = 0
     s.base[ix, 0] = np.arange(len(ix)) * step
 
@@ -54,6 +61,8 @@ def run(step):
         end=float(ts[-1]),
         points=len(s.points),
         cross_points=cross,
+        frames=len(ix),
+        config_sha256=s.config.sha256,
     )
     print(res, flush=True)
     return res

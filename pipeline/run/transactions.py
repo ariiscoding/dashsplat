@@ -24,13 +24,15 @@ def boot_id():
 
 
 def identity():
-    return dict(
-        pid=os.getpid(),
-        boot=boot_id(),
-        started=subprocess.check_output(
+    try:
+        started = subprocess.check_output(
             ["/bin/ps", "-p", str(os.getpid()), "-o", "lstart="], text=True
-        ).strip(),
-    )
+        ).strip()
+    except PermissionError:
+        # macOS sandboxes cannot execute the setuid /bin/ps. This timestamp is
+        # diagnostic only: the kernel flock below remains the ownership check.
+        started = None
+    return dict(pid=os.getpid(), boot=boot_id(), started=started)
 
 
 def syncdir(p):

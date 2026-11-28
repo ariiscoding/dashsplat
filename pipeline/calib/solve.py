@@ -6,28 +6,29 @@ from collections import defaultdict
 import subprocess, argparse
 
 B0 = np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0.0]])
-YAW = [0, 180, 64, -64, 148, -148]
-PITCH = [-3, -32, -5, -5, -5, -5]
-POS = [
-    [1.94, 0, 1.31],
-    [-0.89, 0, 0.82],
-    [1.12, 0.85, 1.15],
-    [1.12, -0.85, 1.15],
-    [2.53, 0.88, 0.79],
-    [2.53, -0.88, 0.79],
-]
+YAW = [CONFIG.data["cameras"][c]["yaw_deg"] for c in CAMS]
+PITCH = [CONFIG.data["cameras"][c]["pitch_deg"] for c in CAMS]
+POS = [CONFIG.data["cameras"][c]["position_m"] for c in CAMS]
 B = Rot.from_euler("ZY", np.column_stack((YAW, -np.array(PITCH))), degrees=True).as_matrix() @ B0
 
 
 class Scene:
     def __init__(self, split="all"):
+        if split not in ("all", "A", "B", "scale"):
+            raise ValueError("unknown calibration split")
+        bind_workspace(CONFIG, W, DATA)
+        self.config = CONFIG
         self.split = split
         self.w = W / split
         self.w.mkdir(exist_ok=True, parents=True)
-        fr = json.load(open(W / "frames.json"))
+        fr = json.loads((W / "frames.json").read_text())
+        bind_frames(CONFIG, W, fr)
         self.fr = fr
         self.nf = len(fr)
-        self.sizes = np.array([json.load(open(DATA / "meta.json"))["sizes"][c] for c in CAMS])
+        meta = json.loads((DATA / "meta.json").read_text())
+        self.sizes = np.array([meta["sizes"][c] for c in CAMS])
+        if not CONFIG.legacy and any(list(self.sizes[i]) != CONFIG.data["cameras"][c]["native_size"] for i, c in enumerate(CAMS)):
+            raise ValueError("scene native dimensions do not match configured cameras")
         self.dt = np.array([r["dt"] for r in fr])
         tl = np.load(DATA / "timeline.npz")
         t = tl["t"]
@@ -47,35 +48,14 @@ class Scene:
             )
         )
         self.dtfr = np.zeros((len(fr), 6))
-        f = np.array([3639, 460, 810, 810, 820, 820])
-        self.prior = np.column_stack(
-            (f, f, self.sizes * 0.5, np.zeros((6, 7)), POS, np.zeros((6, 2)))
-        )
+        self.prior = np.array([
+            c["focal_px"] + (c["principal_point_px"] if c["principal_point_px"] is not None else (self.sizes[i]*.5).tolist())
+            + c["distortion"] + [0., 0., 0.] + c["position_m"]
+            + [c["time_offset_s"], c["readout_s"]]
+            for i, name in enumerate(CAMS) for c in [CONFIG.data["cameras"][name]]
+        ], dtype=float)
         self.cam = self.prior.copy()
-        self.sig = np.broadcast_to(
-            np.array(
-                [
-                    1000,
-                    1000,
-                    35,
-                    35,
-                    0.25,
-                    0.08,
-                    0.01,
-                    0.01,
-                    0.25,
-                    0.25,
-                    0.35,
-                    0.25,
-                    0.12,
-                    0.15,
-                    0.01,
-                    0.008,
-                ]
-            ),
-            (6, 16),
-        ).copy()
-        self.sig[:, :2] = f[:, None] * 0.35
+        self.sig = np.array([CONFIG.data["cameras"][c]["prior_sigma"] for c in CAMS], dtype=float)
         self.pixels = []
         for k in range(len(fr)):
             for c in range(6):
@@ -83,11 +63,13 @@ class Scene:
         self.pixels = np.vstack([np.pad(p, ((0, 3100 - len(p)), (0, 0))) for p in self.pixels])
         self.valid = np.array(
             [
-                (r["seg"] == 5 if split == "scale" else r["seg"] < 5)
+                (CONFIG.role(r) == ("visual_scale" if split == "scale" else "train"))
                 and (split not in ["A", "B"] or (i % 2 == int(split == "B")))
                 for i, r in enumerate(fr)
             ]
         )
+        if self.valid.sum() < 2:
+            raise ValueError(f"{split}: at least two distinct selected exposures are required")
 
     def poses(self):
         tau = self.dt + self.cam[None, :, 14]
@@ -242,6 +224,8 @@ class Scene:
     def initialize(self, tracks, limit, cut):
         # Select tracks with informative angular baselines, but maintain coverage over each frame/camera.
         rng = np.random.default_rng(546)
+        if not tracks:
+            raise ValueError("no conflict-free tracks available for initialization")
         tr = []
         for x in tracks:
             if len(x) > 18:
@@ -279,6 +263,8 @@ class Scene:
             counts[key] += 1
             accepted.append(j)
         aa = np.sort(accepted)
+        if not len(aa):
+            raise ValueError("no tracks pass the unchanged initialization geometry gates")
         self.points = sol[aa]
         self.obs = np.concatenate([tr[j] for j in aa])
         self.pi = np.repeat(np.arange(len(aa)), ns[aa])
@@ -298,11 +284,14 @@ class Scene:
         self.pi = np.cumsum(keep)[pi[ok]] - 1
 
     def ba(self, it, loss, mode=0):
+        if self.config.data.get("purpose") == "fixed_rig_verification" and mode != 2:
+            raise ValueError("fixed-rig verification requires camera-constant BA mode 2")
         nc = 6
         nf = self.nf
         fname = self.w / "ba.txt"
         out = self.w / "solution.bin"
-        sig = np.broadcast_to([0.035, 0.035, 0.013, 0.28, 0.28, 0.45], (nf, 6)).copy()
+        motion = CONFIG.data["trajectory_prior"]
+        sig = np.broadcast_to(motion["sigma"], (nf, 6)).copy()
         if mode == 2:
             sig[:] = 1e6
             sig[np.flatnonzero(self.valid)[0]] = (
@@ -316,7 +305,8 @@ class Scene:
             dx, dy = self.base[b, :2] - self.base[a, :2]
             yaw = (self.base[a, 2] + self.base[b, 2]) / 2
             dd = np.hypot(dx, dy)
-            edges.append([a, b, dx, dy, yaw, dd, 0.018 + 0.016 * dd, 0.018 + 0.008 * dd])
+            sx, sy = motion["motion_forward"], motion["motion_lateral"]
+            edges.append([a, b, dx, dy, yaw, dd, sx[0] + sx[1] * dd, sy[0] + sy[1] * dd])
         with open(fname, "w") as f:
             print(
                 6,
@@ -375,16 +365,117 @@ class Scene:
             points=self.points,
             obs=self.obs,
             pi=self.pi,
+            config_sha256=CONFIG.sha256,
         )
+        json.dump(self.lens_audit(), open(self.w / "lens-domain-audit.json", "w"), indent=2, allow_nan=False)
+        quality = self.source_quality()
+        (self.w / "source-quality.json").write_text(json.dumps(quality, indent=2, allow_nan=False))
+        history_path = self.w / "source-quality-history.json"
+        history = json.loads(history_path.read_text()) if history_path.exists() else []
+        history.append(quality)
+        history_path.write_text(json.dumps(history, indent=2, allow_nan=False))
+
+    def source_quality(self):
+        """Descriptive source support; disconnected temporal initialization is allowed."""
+        image = self.obs // 3100
+        camera = image % 6
+        frame = image // 6
+        uv, z = self.project(self.obs, self.points[self.pi])
+        error = np.linalg.norm(uv - self.pixels[self.obs], axis=1)
+        finite = np.isfinite(error) & np.isfinite(z)
+        positive = finite & (z > 0)
+        cameras = {}
+        for c, name in enumerate(CAMS):
+            use = camera == c
+            good = use & finite
+            cameras[name] = dict(observations=int(use.sum()), points=int(np.unique(self.pi[use]).size),
+                supported_frames=int(np.unique(frame[use]).size), selected_frames=int(self.valid.sum()),
+                nonfinite_observations=int((use & ~finite).sum()),
+                nonpositive_depth_observations=int((use & finite & (z <= 0)).sum()),
+                finite_reprojection_median_px=float(np.median(error[good])) if good.any() else None,
+                finite_reprojection_p95_px=float(np.percentile(error[good],95)) if good.any() else None)
+        point_cameras = [set() for _ in self.points]
+        point_images = [set() for _ in self.points]
+        for p, c, im in zip(self.pi.tolist(), camera.tolist(), image.tolist()):
+            point_cameras[p].add(c); point_images[p].add(im)
+        edges = {}
+        adjacency = {c:set() for c in range(6)}
+        for cs in point_cameras:
+            for a, b in itertools.combinations(sorted(cs),2):
+                key=f"{CAMS[a]}--{CAMS[b]}";edges[key]=edges.get(key,0)+1
+                adjacency[a].add(b);adjacency[b].add(a)
+        remaining=set(range(6));components=[]
+        while remaining:
+            start=min(remaining);group={start};todo=[start]
+            while todo:
+                current=todo.pop()
+                for other in adjacency[current]-group:
+                    group.add(other);todo.append(other)
+            remaining-=group;components.append([CAMS[c] for c in sorted(group)])
+        return dict(config_sha256=CONFIG.sha256, split=self.split, cameras=cameras,
+                    points=len(self.points), observations=len(self.obs),
+                    all_observations_finite_positive=bool(positive.all()),
+                    points_below_three_distinct_images=sum(len(v)<3 for v in point_images),
+                    cross_camera_points=sum(len(v)>1 for v in point_cameras),
+                    shared_landmark_edges=edges, camera_components=components,
+                    all_six_cameras_connected=len(components)==1,
+                    calibration_accepted=False, rig_accepted=False,
+                    note="Shared tracks indicate source connectivity, not independent rig validation; the first temporal-only pass is intentionally disconnected.")
+
+    def lens_audit(self):
+        """Numerical/domain evidence, never a physical calibration acceptance."""
+        cameras = {}
+        for i, name in enumerate(CAMS):
+            p = self.cam[i]
+            nodes = self.obs[self.obs // 3100 % 6 == i]
+            ratio = p[:2] / self.prior[i, :2]
+            bounded = bool(np.all((ratio > .48 + 1e-5) & (ratio < 1.75 - 1e-5)))
+            finite = bool(np.isfinite(p).all() and np.all(p[:2] > 0))
+            closure = None
+            monotonic = False
+            if finite and len(nodes):
+                xy = (self.pixels[nodes] - p[2:4]) / p[:2]
+                r = np.linalg.norm(xy, axis=1)
+                theta = r.copy()
+                for _ in range(7):
+                    t = theta**2
+                    theta -= np.clip((theta*(1+t*(p[4]+t*p[5]))-r)
+                                     / np.maximum(.2, 1+t*(3*p[4]+5*t*p[5])), -.15, .15)
+                if np.isfinite(theta).all():
+                    grid = np.linspace(0., max(float(theta.max()), 0.), 257)
+                    derivative = 1 + 3*p[4]*grid**2 + 5*p[5]*grid**4
+                    monotonic = bool(np.all(theta >= 0) and np.all(theta < np.pi) and np.all(derivative > 0))
+                    error = np.abs(theta*(1+theta**2*(p[4]+theta**2*p[5]))-r)*max(p[:2])
+                    closure = float(error.max()) if np.isfinite(error).all() else None
+            fixed = bool(np.all(p[6:8] == 0) and (i != 0 or p[5] == 0))
+            pp_inside = bool(np.all(p[2:4] >= .5) and np.all(p[2:4] <= self.sizes[i] - .5))
+            cameras[name] = dict(observations=int(len(nodes)), finite=finite,
+                                 focal_strictly_inside_upstream_bounds=bounded,
+                                 monotonic_on_observed_radial_domain=monotonic,
+                                 max_inverse_forward_error_px=closure,
+                                 fixed_coefficients_unchanged=fixed,
+                                 principal_point_inside_native_image=pp_inside,
+                                 numerical_domain_passed=bool(finite and bounded and monotonic and fixed and pp_inside
+                                     and closure is not None and closure <= .001))
+        return dict(config_sha256=CONFIG.sha256, cameras=cameras,
+                    all_camera_domains_passed=all(c["numerical_domain_passed"] for c in cameras.values()),
+                    domain_scope="observed radial support, sampled monotonicity; no sensor-rim extrapolation",
+                    calibration_accepted=False, rig_accepted=False)
 
     def load(self):
         d = np.load(self.w / "result.npz")
+        if str(d["config_sha256"]) != CONFIG.sha256:
+            raise ValueError("saved scene belongs to a different calibration config")
         self.cam, self.dtfr, self.points, self.obs, self.pi = [
             d[k] for k in ["cam", "frame", "points", "obs", "pi"]
         ]
         return self
 
     def run(self):
+        if self.config.data.get("purpose") == "fixed_rig_verification":
+            raise ValueError("fixed-rig verification cannot fit camera calibration")
+        if self.split == "scale":
+            raise ValueError("use scale.py for blind scale validation; solve.py scale retains telemetry initialization")
         mode = 2 if self.split == "scale" else 0
         if mode:
             self.cam = np.load(W / "all/result.npz")["cam"].copy()

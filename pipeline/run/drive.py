@@ -136,6 +136,21 @@ def require_calibration_bundle(home=HOME):
         )
 
 
+def body_envelope_input():
+    """Bind explicit exclusion input to road/ground cache identities."""
+    # Direct script execution puts pipeline/run, not the checkout root, on
+    # sys.path. Resolve this source helper without requiring ambient PYTHONPATH.
+    source_root = str(HERE.parents[1])
+    if source_root not in sys.path:
+        sys.path.insert(0, source_root)
+    from pipeline.common.body_envelope import load_body_envelope
+
+    body = load_body_envelope()
+    if body.config_path is None:
+        return None
+    return dict(path=body.config_path, sha256=body.config_sha256)
+
+
 def stamp():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(
         timespec="milliseconds"
@@ -200,11 +215,11 @@ def sources(stage, legacy=None):
         "ingest": ["ingest"],
         "calibration": ["common", "calib"],
         "poses": ["common", "poses"],
-        "road": ["road", "poses"],
+        "road": ["common", "road", "poses"],
         "keyframes": ["depth"],
         "masks": ["masks", "depth"],
         "photo": ["photo"],
-        "ground": ["road", "photo", "scene"],
+        "ground": ["common", "road", "photo", "scene"],
         "atlas": ["groundtex"],
         "movers": ["movers"],
         "production": ["depth", "masks"],
@@ -223,6 +238,9 @@ def sources(stage, legacy=None):
         files.append(HERE / "drive.py")
     if stage == "calibration":
         files.append(HERE / "calibration.py")
+        files.append(HERE / "verification_context.py")
+    if stage in ("road", "ground"):
+        files.append(HERE.parent / "common/body_envelope.py")
     if stage in FULL:
         files.append(HERE / "full.py")
     if stage in ("teacher", "clip"):
@@ -247,10 +265,29 @@ def sources(stage, legacy=None):
     )
 
 
+_PROCESS_SCAN_WARNED = False
+
+
 def heavy(group=None):
-    text = subprocess.check_output(
-        ["ps", "-ww", "-Ao", "pid=,pcpu=,command="], text=True
-    )
+    global _PROCESS_SCAN_WARNED
+    try:
+        text = subprocess.check_output(
+            ["/bin/ps", "-ww", "-Ao", "pid=,pcpu=,command="], text=True
+        )
+    except PermissionError:
+        # This advisory scan also detects legacy jobs that do not take our lock.
+        # Sandboxes may forbid ps; the installation's kernel flock still gates
+        # every expensive stage. An unavailable scan does not prove idle hardware.
+        if not _PROCESS_SCAN_WARNED:
+            print(
+                "warning: process scan unavailable (ps permission denied); "
+                "reconstruction lock remains enforced, but legacy jobs cannot "
+                "be detected or yielded to",
+                file=sys.stderr,
+                flush=True,
+            )
+            _PROCESS_SCAN_WARNED = True
+        return []
     found = []
     for line in text.splitlines():
         cols = line.strip().split(None, 2)
@@ -553,6 +590,13 @@ def run(a):
                 forced = True
             code = sources(k)
             inputs = {"preceding_outputs": upstream, "raw_inventory": raw}
+            if k in ("road", "ground"):
+                body_input = body_envelope_input()
+                inputs["body_envelope"] = body_input
+                if body_input is not None:
+                    # Workers change cwd to a fresh generation; preserve the
+                    # exact file resolved and hashed by the controller.
+                    env["BODY_ENVELOPE_CONFIG"] = body_input["path"]
             if k in ("inventory", "calibration"):
                 rig_path = HOME / "calib/rig.json"
                 inputs["installed_rig"] = sig(rig_path) if rig_path.exists() else None
@@ -563,9 +607,19 @@ def run(a):
                 if a.rig != "stored":
                     solver_path = HOME / "work/calib/build/rig_ba"
                     inputs["rig_ba"] = sig(solver_path) if solver_path.exists() else None
-                    inputs["gross_baseline_sha256"] = hashlib.sha256(
-                        (HERE / "rig-baseline.json").read_bytes()
-                    ).hexdigest()
+                    source_root = str(HERE.parents[1])
+                    if source_root not in sys.path:
+                        sys.path.insert(0, source_root)
+                    from verification_context import verification_inputs
+                    refit_config = os.environ.get("CALIB_CONFIG") if a.rig == "refit" else None
+                    if a.rig == "refit" and not refit_config:
+                        raise ValueError("refit requires explicit CALIB_CONFIG vehicle priors")
+                    verification = verification_inputs(
+                        os.environ.get("RIG_BASELINE_PATH", HERE / "rig-baseline.json"), refit_config)
+                    inputs["verification_inputs"] = verification
+                    env["RIG_BASELINE_PATH"] = verification["baseline_path"]
+                    if refit_config:
+                        env["CALIB_CONFIG"] = verification["refit_config_path"]
             key = digest([k, inputs, params, code])
             prev = rec.get(k, {})
             valid = False

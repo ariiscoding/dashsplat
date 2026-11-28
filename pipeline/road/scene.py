@@ -6,6 +6,7 @@ import os, json, time
 import cv2 as cv
 import numpy as np
 from pipeline.common.rig import Trajectory
+from pipeline.common.body_envelope import load_body_envelope, write_body_envelope_record
 from pipeline.photo.model import Photometry, basis
 import ctypes as ct
 import sys, shutil, subprocess
@@ -40,7 +41,7 @@ def reader(p):
     return np.memmap(p, "<f4", "r", off, (n, 24))
 
 
-def native(work=W):
+def native(work=W, body=None):
     lib = ct.CDLL(str(work / "ground.dylib"))
     P = ct.c_void_p
     I = ct.c_int
@@ -52,6 +53,11 @@ def native(work=W):
     lib.packet.argtypes = [P, F, F, I]
     lib.finish.argtypes = [P, ct.c_char_p, ct.c_char_p, P]
     lib.finish.restype = ct.c_long
+    if body is not None and body.config_path is not None:
+        if not hasattr(lib, "set_body_envelope"):
+            raise RuntimeError("rebuild ground native library to apply explicit body envelope")
+        lib.set_body_envelope.argtypes = [P, ct.c_double, ct.c_double, ct.c_double, ct.c_double]
+        lib.set_body_envelope.restype = I
     return lib
 
 
@@ -80,6 +86,7 @@ def build(name, version=1):
     from pipeline.photo.sample import CAMS, NAMES, frame, mask_index, read_mask
     from pipeline.common.rig import frame_table
 
+    body = load_body_envelope("ground")
     start = time.monotonic()
     v2 = version == 2
     work = RS / "maps/ground-v2" if v2 else W
@@ -140,7 +147,7 @@ def build(name, version=1):
         pp = dict(np.load(RS / "photo" / ("live-v2.npz" if live else "stitched.npz")))
         pp.update(gain=tone, ns=s["ns"], ready=s["ready"])
         np.savez(RS / "photo" / f"{name}-ground-v2.npz", **pp)
-    lib = native(work)
+    lib = native(work, body)
     t = s["t"]
     mid = tr.T_world_ego(t)
     p = mid[:, :2, 3]
@@ -303,6 +310,10 @@ def build(name, version=1):
         geo = np.zeros((220, 220), "f") if raised else None
         stats = np.zeros(8 if v2 else 6, "i4")
         try:
+            if body.config_path is not None and not lib.set_body_envelope(
+                g, body.x_min_m, body.x_max_m, body.y_min_m, body.y_max_m
+            ):
+                raise ValueError("native body-envelope configuration was rejected")
             for k in keys:
                 # The map is immutable on a stop; frame masks still update visibility at 4 Hz.
                 while nextpt < len(raised) and (not live or raised[nextpt][0] <= t[k]):
@@ -447,6 +458,7 @@ def build(name, version=1):
         },
     )
     (scr / "summary.json").write_text(json.dumps(ms, indent=2))
+    write_body_envelope_record(body, scene / "body-envelope.json")
     print(name, ms, flush=True)
 
 

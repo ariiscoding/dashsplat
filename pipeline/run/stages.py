@@ -134,6 +134,10 @@ def road():
     from pipeline.road import pairs
     from pipeline.road.geometry import ground_to_pixels, pixels_to_ground
 
+    for stem in ("ego_v1", "ego_causal_v1"):
+        p = Path("poses") / (stem + ".npz")
+        if not p.is_file():
+            raise FileNotFoundError(f"expected source trajectory missing: {p}")
     inv = read("inventory.json")
     pairs.SEG = [(str(i), a, b) for i, (a, b) in enumerate(inv["moving"])]
     pairs.build()
@@ -148,6 +152,8 @@ def road():
     m = np.load("work/road/pairs.npy", mmap_mode="r")
     for stem in ("ego", "ego_causal"):
         p = Path("work/road") / (stem + ".npz")
+        if not p.is_file():
+            raise FileNotFoundError(f"expected refined road trajectory missing: {p}")
         tr = Trajectory(p)
         R = tr.poses[:, :3, :3]
         if (

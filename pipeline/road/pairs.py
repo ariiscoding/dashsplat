@@ -2,6 +2,7 @@
 
 from pipeline.poses.motion import inputs, knots, RS, W as PW, D, NAMES, OUT
 from pipeline.common.rig import load_rig, Trajectory
+from pipeline.common.body_envelope import load_body_envelope, write_body_envelope_record
 import numpy as np, cv2 as cv, json, os
 from pathlib import Path
 from functools import lru_cache
@@ -30,7 +31,8 @@ def road_color(im):
     return (~(grass | verydark | strong)).astype("uint8")
 
 
-def plan_camera(cam):
+def plan_camera(cam, body=None):
+    body = load_body_envelope("pairs") if body is None else body
     axis = np.arange(-HALF, HALF + 0.002, CELL)
     x, y = np.meshgrid(axis, axis)
     P = np.stack((x, y, x * 0), -1)
@@ -40,7 +42,7 @@ def plan_camera(cam):
     ok &= (
         (x * x + y * y < 12**2)
         & (ray[:, :, 2] > 0.05)
-        & ~((x > -0.99) & (x < 3.75) & (abs(y) < 0.94))
+        & ~body.contains(x, y)
     )
     iy, ix = np.nonzero(ok)
     sl = np.s_[iy.min() : iy.max() + 1, ix.min() : ix.max() + 1]
@@ -65,7 +67,25 @@ def peak(image, template, mask, delta=4):
     return (np.array([x + dx, y + dy]), hi, margin) if margin > 0.065 else None
 
 
+def bind_patch_cache(work, body):
+    """Refuse stale or unbound blocks before replacing their envelope receipt."""
+    cache = work / "patch-blocks"
+    receipt = work / "body-envelope.json"
+    if cache.exists() and any(cache.iterdir()):
+        try:
+            recorded = json.loads(receipt.read_text())
+        except (OSError, ValueError) as error:
+            raise ValueError("road patch cache has no valid body-envelope binding; use fresh scratch") from error
+        if recorded != body.as_record():
+            raise ValueError("road patch cache belongs to a different body envelope; use fresh scratch")
+    cache.mkdir(parents=True, exist_ok=True)
+    write_body_envelope_record(body, receipt)
+    return cache
+
+
 def build():
+    body = load_body_envelope("pairs")
+    cache = bind_patch_cache(WORK, body)
     s, d, t, B, stop = inputs()
     kt = s["t"]
     ds = s["distance"]
@@ -84,7 +104,7 @@ def build():
     ix = np.unique(keep)
     ix = ix[~s["stop"][ix]]
     C = [load_rig(RS / "calib/rig.json")[n] for n in NAMES]
-    cams = [plan_camera(c) for c in C]
+    cams = [plan_camera(c, body) for c in C]
     tr = Trajectory(OUT / "ego_causal_v1.npz")
     xy = []
     yaw = []
@@ -94,9 +114,6 @@ def build():
         yaw.append(np.arctan2(T[:, 1, 0], T[:, 0, 0]))
     xy = np.stack(xy, 1)
     yaw = np.stack(yaw, 1)
-    WORK.mkdir(exist_ok=True, parents=True)
-    cache = WORK / "patch-blocks"
-    cache.mkdir(exist_ok=True)
     HP = 13
     rad = 24
     sid = HP + rad

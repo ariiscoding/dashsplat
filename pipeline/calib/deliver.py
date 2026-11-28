@@ -5,7 +5,24 @@ from scipy.optimize import brentq
 from collections import Counter
 
 
+def radial_angle_or_none(radius, k1, k2):
+    """Report unsupported rim inversion without extrapolating or refitting."""
+    if not np.isfinite([radius, k1, k2]).all() or radius < 0:
+        return None
+    try:
+        theta = brentq(lambda t: t*(1+t*t*(k1+k2*t*t))-radius, 0, 1.85)
+    except ValueError:
+        return None
+    domain = np.linspace(0, theta, 257)
+    if not np.all(1 + 3*k1*domain**2 + 5*k2*domain**4 > 0):
+        return None
+    return float(np.rad2deg(theta))
+
+
 def bundle(s):
+    audit = s.lens_audit()
+    if not s.config.legacy and not audit["all_camera_domains_passed"]:
+        raise ValueError("cannot deliver: observed lens domain or focal-bound audit failed")
     axes, centre, g = align(s)
     R = axes.T @ B @ Rot.from_rotvec(s.cam[:, 8:11]).as_matrix()
     pos = (s.cam[:, 11:14] - centre) @ axes
@@ -24,14 +41,15 @@ def bundle(s):
         mask.append(m)
         x = np.flatnonzero(m[int(p[3])])
         y = np.flatnonzero(m[:, int(p[2])])
-        inv = lambda r: np.rad2deg(
-            brentq(lambda t: t * (1 + t * t * (p[4] + t * t * p[5])) - r, 0, 1.85)
-        )
-        angles = lambda a, b, d: inv(abs(a - p[2 + d]) / p[d]) + inv(abs(b - p[2 + d]) / p[d])
-        fov.append([angles(x[0] + 0.5, x[-1] + 0.5, 0), angles(y[0] + 0.5, y[-1] + 0.5, 1)])
+        def angles(a, b, axis):
+            aa = radial_angle_or_none(abs(a-p[2+axis])/p[axis],p[4],p[5])
+            bb = radial_angle_or_none(abs(b-p[2+axis])/p[axis],p[4],p[5])
+            return None if aa is None or bb is None else aa+bb
+        fov.append([angles(x[0]+.5,x[-1]+.5,0) if len(x) else None,
+                    angles(y[0]+.5,y[-1]+.5,1) if len(y) else None])
         full.append([angles(0.5, w - 0.5, 0), angles(0.5, h - 0.5, 1)])
     return dict(
-        R=R, pos=pos, ori=ori, g=g, err=err, c=c, fov=np.array(fov), full=np.array(full), mask=mask
+        R=R, pos=pos, ori=ori, g=g, err=err, c=c, fov=np.array(fov,dtype=object), full=np.array(full,dtype=object), mask=mask
     )
 
 
@@ -39,6 +57,10 @@ def transfers(s):
     # Withhold every target-camera observation when triangulating X. Never
     # threshold the target reprojection error, either for selection or stats.
     n = s.obs
+    empty = (np.empty(0, dtype=int), np.empty(0, dtype=int), np.empty((0, 2), dtype=float))
+    s.transfer_audit = dict(triangulated_candidates=0, positive_target_depth=0)
+    if not len(n):
+        return empty
     O, r = s.rays(n)
     M = np.eye(3)[None] - r[:, :, None] * r[:, None, :]
     b = np.einsum("nij,nj->ni", M, O)
@@ -74,25 +96,38 @@ def transfers(s):
                     continue
                 near = si[np.argmin(abs(n[si] // 3100 // 6 - k))]
                 items.append([target, n[near], *X])
+    if not items:
+        return empty
     data = np.array(items)
     tar = data[:, 0].astype(int)
     src = data[:, 1].astype(int)
     uv, z = s.project(tar, data[:, 2:])
     ok = z > 0.03
+    s.transfer_audit = dict(triangulated_candidates=len(items), positive_target_depth=int(ok.sum()),
+                           nonpositive_target_depth=int((~ok).sum()),
+                           target_depth_filter="unchanged upstream z > 0.03 m policy")
     return tar[ok], src[ok], uv[ok]
+
+
+def training_debug_index(s):
+    indices = np.flatnonzero(s.valid)
+    if not len(indices) or any(s.config.role(s.fr[k]) != "train" for k in indices):
+        raise ValueError("delivery figures require a training-only scene")
+    return int(indices[len(indices) // 2])
 
 
 def debug(s, d):
     debug = OUT / "debug"
     debug.mkdir(exist_ok=True)
     tar, src, uv = transfers(s)
+    (debug / "transfer-support.json").write_text(json.dumps(s.transfer_audit, indent=2))
     err = np.linalg.norm(s.pixels[tar] - uv, axis=1)
     c = tar // 3100 % 6
     stats = []
     smallr = []
     smallo = []
+    k = training_debug_index(s)
     for i, name in enumerate(CAMS):
-        k = int(np.argmin([abs(x["t"] - 85.5) for x in s.fr]))
         im = cv.imread(str(DATA / "frames" / name / f"{s.fr[k]['ns'][i]:06d}.jpg"))
         w, h = s.sizes[i]
         p = s.cam[i]
@@ -107,6 +142,14 @@ def debug(s, d):
         cv.imwrite(str(debug / f"{name}-rectified.jpg"), rect)
         smallr.append(cv.resize(rect, (420, 272)))
         use = np.flatnonzero(c == i)
+        if not len(use):
+            placeholder = np.zeros((300, 860, 3), np.uint8)
+            cv.putText(placeholder, f"{name}: no eligible cross-camera transfers", (15, 150),
+                       cv.FONT_HERSHEY_SIMPLEX, .65, (255, 255, 255), 1, cv.LINE_AA)
+            smallo.append(placeholder)
+            cv.imwrite(str(debug / f"{name}-transfer.jpg"), placeholder)
+            stats.append([0, None, None, None, None, 0])
+            continue
         ts = tar // 3100
         ss = src // 3100
         pair = Counter(zip(ts[use].tolist(), ss[use].tolist())).most_common(1)[0][0]
@@ -191,7 +234,9 @@ def main():
     Bsplit = Scene("B").load()
     a, b = bundle(A), bundle(Bsplit)
     stats = debug(s, d)
-    rig = {"cameras": {}}
+    rig = {"cameras": {}, "config_sha256": s.config.sha256,
+           "vehicle": s.config.data["vehicle"], "calibration_accepted": False,
+           "rig_accepted": False, "metric_accuracy_validated": False}
     per = []
     for i, n in enumerate(CAMS):
         p = s.cam[i]
@@ -228,17 +273,20 @@ def main():
         )
     json.dump(rig, open(OUT / "rig.json", "w"), indent=2)
     lines = [
-        "# Six-camera rig calibration — single HW4 drive",
+        "# Six-camera rig calibration — configured drive",
         "",
-        "**Result:** six footage-fitted lenses and poses. Subpixel RMS is an inlier fit statistic. Absolute axle position and independent metric scale are less certain; see below.",
+        "**Result:** candidate footage-fitted lenses and poses; no automatic calibration or rig acceptance. RMS is an inlier fit statistic. Absolute axle position, exposure timing and metric accuracy require independent review.",
+        f"Configuration SHA256: `{s.config.sha256}`. Vehicle identity and nominal-input provenance: {s.config.data['vehicle']}; {s.config.data['provenance']}.",
         "",
         "## Method",
         "",
-        "RootSIFT matches, robust pair filtering, conflict-free temporal tracks and later cross-camera joins. Joint CPU Ceres sparse-Schur BA fits per-frame 6-DoF ego corrections, metric landmarks, lens focal lengths/centres, two equidistant distortion terms (one for front), camera poses, effective exposure offsets and rolling shutter. k3/k4 are fixed at zero: high-order terms cannot be reliably separated from this drive. Pixel centres follow COLMAP: the top-left centre is (0.5, 0.5). World is ENU; camera axes right/down/forward; the exported transform maps camera to ego. No learned models or factory rig parameters. Physical mount locations and the published front focal length are initial/soft priors, not ground truth.",
+        "RootSIFT matches, robust pair filtering, conflict-free temporal tracks and later cross-camera joins. Joint CPU Ceres sparse-Schur BA fits per-frame 6-DoF ego corrections, telemetry-scaled landmarks, lens focal lengths/centres, two equidistant distortion terms (one for front), camera poses, effective exposure offsets and rolling shutter. k3/k4 and front k2 remain fixed at zero as an upstream model restriction. Pixel centres follow COLMAP: the top-left centre is (0.5, 0.5). World is ENU; camera axes right/down/forward; the exported transform maps camera to ego. Nominal mounts, optics and prior sigmas come from the explicit configuration; they are not measurements or calibrated uncertainty.",
         "",
         "The fit uses "
         + str(int(s.valid.sum()))
-        + " synchronized rig frames from five windows (0–4, 82–94, 95–104, 104.1–111.4, 318.5–325 s). Speed-integrated displacement fixes metric scale. Heading and pose soft priors plus a no-lateral-slip and along-track increment residual define the vehicle frame. Dark borders and bodywork are manual polygons from the temporal median of moving footage. Triangulation requires ≥3 consistent observations and rejects behind-camera points. Cauchy BA is followed by 4 px and 3 px geometric outlier gates; the final timing fit does not rethreshold the observations. RMS is sqrt(mean(dx²+dy²)) in native-resolution pixels.",
+        + " selected rig keyframes from configured training windows "
+        + str([(w['start_s'], w['end_s']) for w in s.config.data['selection']['windows'] if w['role'] == 'train'])
+        + ". Per-stream clock offsets are retained; exact physical exposure synchrony is not established. Speed-integrated displacement supplies scale. Heading/pose soft priors and no-lateral-slip/along-track residuals express the declared vehicle-motion assumptions. Body masks are explicit per-camera inputs (historical polygons only in the explicit legacy profile). Triangulation requires ≥3 observations and rejects behind-camera points. The original Cauchy BA and 4 px/3 px outlier stages are unchanged; the timing fit does not rethreshold observations. RMS is sqrt(mean(dx²+dy²)) in native pixels.",
         "",
         "## Rig and final bundle",
         "",
@@ -247,7 +295,7 @@ def main():
         "|Camera|Usable H × V (°)|Sensor H × V (°)|x, y, z (m)|yaw, pitch, roll (°)|RMS / p95 (px)|inlier obs / tracks|offset / readout (ms)|",
         "|---|---:|---:|---|---|---:|---:|---:|",
     ]
-    fmt = lambda v, n: ", ".join(f"{x:.{n}f}" for x in v)
+    fmt = lambda v, n: ", ".join("unavailable" if x is None else f"{x:.{n}f}" for x in v)
     for i, n in enumerate(CAMS):
         v = per[i]
         lines.append(
@@ -264,7 +312,7 @@ def main():
     lines += [
         f"The rear tyre corridor photometric road-plane sweep accepted {g['road_pairs']}/{g['road_total']} frame pairs. Its median height in the preliminary frame was {g['road']:.3f} m; 16th–84th percentiles {fmt(g['road_range'], 3)} m. Grades and suspension motion limit absolute height. Yaw comes from robust mid-arc travel direction; lateral zero is the mean of the two left/right mount midpoints. No mirror rotations or pair-specific coordinate equality were imposed.",
         "",
-        f"The no-slip rear-axle fit alone puts the back lens at x={g['rear_x_unconstrained']:.3f} m, outside the car’s −0.977 m rear extent. The delivered common longitudinal origin is the nearest feasible one under that hard body-envelope bound. The {100 * abs(g['x_axle_raw'] - g['x_axle_used']):.1f} cm change applies to all six; it is not a measurement of the rear lens recess. Trust relative baselines more than absolute x. The lateral residual at the unconstrained solution is {g['lateral_rms'] * 1000:.1f} mm per increment (already informed by the no-slip prior).",
+        f"The configured rear-overhang bound is {g['rear_overhang_bound_m']} m (None means disabled), provenance: {g['body_bound_provenance']}. Bound active: {g['body_bound_active']}. Unconstrained back-lens x is {g['rear_x_unconstrained']:.3f} m; common-origin adjustment is {100 * abs(g['x_axle_raw'] - g['x_axle_used']):.1f} cm. This is not a measurement of camera recess or axle reference. Lateral residual: {g['lateral_rms'] * 1000:.1f} mm per increment, already informed by the no-slip prior.",
         "",
     ]
     pairs = []
@@ -281,7 +329,7 @@ def main():
         "",
         "## Independent frame splits",
         "",
-        "Alternating keyframes from each route window, no shared images; features, matches, track assembly, triangulation, BA, timing and ground alignment are fit separately from identical starting priors. The scenes are shared, so this is same-drive repeatability, not between-drive accuracy. Distortion differences are absolute coefficient units (percentage is meaningless near zero). The body bound anchors back x in each run.",
+        "Alternating selected training keyframes, with native exposure identities deduplicated before splitting. Descriptors are computed once; matches, track assembly, triangulation, BA, timing and ground alignment use the disjoint images and identical priors. Scenes are shared, so this is same-drive repeatability, not between-drive accuracy. Distortion differences use absolute coefficient units. The configured body bound is reported separately in each run.",
         "",
         "|Camera|max Δf/f|Δ principal point (max axis px)|max Δk|Δ position (cm)|Δ orientation (°)|Δ offset / readout (ms)|",
         "|---|---:|---:|---:|---:|---:|---:|",
@@ -298,7 +346,7 @@ def main():
         "",
         "## Held-out scale",
         "",
-        f"{v[0]['start']:.3f}–{v[0]['end']:.3f} s, excluded from both rig and ground fits. Freeze the rig and solve 18 held-out poses and landmarks, with one fixed gauge pose, no velocity/odometric measurements, and only visual velocities for exposure compensation. Arbitrary forward spacings of 0.60 and 1.30 m lead to {v[0]['distance']:.4f} and {v[1]['distance']:.4f} m, with {v[0]['cross_points']} / {v[1]['cross_points']} multi-camera landmarks. Integrated telemetry: {te:.4f} m. Difference **{(v[0]['distance'] / te - 1) * 100:+.2f}%**. This misses the ±1% goal; the rig was not rescaled to the holdout. This short departure is not a whole-drive metric accuracy claim.",
+        f"{v[0]['start']:.3f}–{v[0]['end']:.3f} s, excluded from rig and ground fits. The frozen rig and {v[0]['frames']} visual-only poses are tested from spacings {v[0]['start_spacing_m']} and {v[1]['start_spacing_m']} m. One pose fixes the gauge; velocities for exposure compensation come from the visual solution. Distances: {v[0]['distance']:.4f} / {v[1]['distance']:.4f} m; shared landmarks: {v[0]['cross_points']} / {v[1]['cross_points']}. Integrated telemetry: {te:.4f} m. Relative differences: {(v[0]['distance'] / te - 1) * 100:+.2f}% / {(v[1]['distance'] / te - 1) * 100:+.2f}%. These are diagnostics, not automatic metric acceptance; the rig was not rescaled to this check.",
         "",
         "## Cross-camera checks",
         "",
@@ -309,10 +357,13 @@ def main():
     ]
     for i, n in enumerate(CAMS):
         k, med, p90, sm, mx, count = stats[i]
-        lines.append(f"|{n}|{k}|{med:.2f} / {p90:.2f}|{count} / {sm:.2f} / {mx:.2f}|")
+        if k == 0:
+            lines.append(f"|{n}|0|unsupported|0 / unavailable / unavailable|")
+        else:
+            lines.append(f"|{n}|{k}|{med:.2f} / {p90:.2f}|{count} / {sm:.2f} / {mx:.2f}|")
     lines += [
         "",
-        "The rear is retained. Its masked rim and bumper are not extrapolated into the rectified view. Confidence in the usable optical core is much higher than in the extreme rim or its absolute longitudinal mount. Rectified images use a forward pinhole crop, not a full-width fill of a nearly 180° fisheye. Inspection of the rectified drive-through images showed straight masonry joints, posts and lane edges. All six paired overlays place projections on the same identifiable landmarks (traffic signal supports, façade edges, signs and trees); the front has the largest transfer errors.",
+        "The generated rectifications and overlays require actual visual review. This script makes no claim that lines are straight or projections identify the correct landmarks. Forward-pinhole crops and observed-domain checks do not validate the extreme lens rim, unseen windows, a complete physical rig, or metric accuracy.",
         "",
     ]
     (OUT / "report.md").write_text(chr(10).join(lines))

@@ -61,6 +61,8 @@ struct Run {
 };
 struct Tile {
   double x, y;
+  double body_x_min = -.98, body_x_max = 3.75,
+         body_y_min = -1.05, body_y_max = 1.05;
   bool live, v2;
   vector<Cell> C;
   vector<Fine> f;
@@ -72,11 +74,26 @@ struct Tile {
   Tile(int ix, int iy, int v)
       : x(ix * 50.), y(iy * 50.), live(v & 1), v2(v >= 2), C(M * M),
         f(M * M * 16) {}
+  bool body_excluded(double lon, double lateral) const {
+    return lon > body_x_min && lon < body_x_max &&
+           lateral > body_y_min && lateral < body_y_max;
+  }
 };
 extern "C" void *create(int ix, int iy, int live) {
   return new Tile(ix, iy, live);
 }
 extern "C" void release(void *t) { delete (Tile *)t; }
+// Per-instance configuration: existing create/see/packet/finish ABI stays intact.
+extern "C" int set_body_envelope(void *ptr, double xmin, double xmax,
+                                  double ymin, double ymax) {
+  if (!ptr || !isfinite(xmin) || !isfinite(xmax) || !isfinite(ymin) ||
+      !isfinite(ymax) || xmin >= xmax || ymin >= ymax)
+    return 0;
+  auto &g = *(Tile *)ptr;
+  g.body_x_min = xmin; g.body_x_max = xmax;
+  g.body_y_min = ymin; g.body_y_max = ymax;
+  return 1;
+}
 inline float clampf(float x, float a, float b) { return min(b, max(a, x)); }
 // row[r]: world-to-camera rotation (9), camera centre (3), upward plane n and d
 // (4).
@@ -235,13 +252,14 @@ extern "C" void see(void *ptr, int cam, float tm, const double *E,
     for (int x = x0; x < x1; x++) {
       int m = y * M + x;
       float wx = g.x + (x + .5) * S, wy = g.y + (y + .5) * S, dx = wx - ox,
-            dy = wy - oy, dist = hypot(dx, dy), lat = abs(-sn * dx + cs * dy),
+            dy = wy - oy, dist = hypot(dx, dy), lateral = -sn * dx + cs * dy,
+            lat = abs(lateral),
             lon = dx * cs + dy * sn;
       if ((!g.v2 &&
            (dist > 19.8 || lat > 10.8 || ch / max(.9f, dist) < .057f)) ||
           (g.v2 && (lat > 20 || dist > (cam == 0 ? 82. : 30.) ||
                     (cam == 0 && lon < 0))) ||
-          (lat < 1.05 && lon > -.98 && lon < 3.75) || dist < .9)
+          g.body_excluded(lon, lateral) || dist < .9)
         continue;
       auto p = &grid[(y - y0) * width + x - x0];
       View A = p[0], B = p[1], C = p[width], D = p[width + 1];

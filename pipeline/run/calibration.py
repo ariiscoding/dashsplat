@@ -16,16 +16,29 @@ from scipy.spatial.transform import Rotation as Rot
 
 from raw import write
 from stages import HOME, binlink, read
+from verification_context import CAMERA_NAMES, require_disjoint_selection, write_context
 
-sys.path.insert(0, str(HOME / "pipeline/calib"))
-from deliver import bundle, transfers
-from features import CAMS, W, extract, match
-from ground import measure
-from solve import B, Scene
+CAMS = list(CAMERA_NAMES)
+
+W = Path(os.environ.get("RS", ".")).resolve() / "work/calib"
+
+
+def load_solver():
+    """Load bootstrap configuration only for an actual verification/fit path."""
+    global bundle, transfers, CAMS, W, extract, match, masks, CONFIG, bind_frames, measure, B, Scene
+    sys.path.insert(0, str(HOME / "pipeline/calib"))
+    from deliver import bundle, transfers
+    from features import CAMS, W, extract, match, masks, CONFIG, bind_frames
+    from ground import measure
+    from solve import B, Scene
 
 
 class SparseEvidence(ValueError):
     pass
+
+
+class RefitRejected(RuntimeError):
+    """Expected fitted-quality rejection, never a setup or provenance failure."""
 
 
 def samples():
@@ -95,6 +108,7 @@ def samples():
                     xy=xy[k].tolist(),
                     yaw=float(tl["yaw"][k]),
                     seg=seg,
+                    native_ids=[dict(clip=rr[u]["clip"], pts=rr[u]["pts"]) for rr, u in zip(rows, ids)],
                     ns=[rr[u]["n"] for rr, u in zip(rows, ids)],
                     dt=delta,
                 )
@@ -106,24 +120,85 @@ def samples():
         raise SparseEvidence(
             "not enough synchronized six-camera shutters to verify the rig"
         )
-    return hh, [r for s, (i, j) in enumerate(sorted(selected)) for r in make(i, j, s)]
+    training = [r for s, (i, j) in enumerate(sorted(selected)) for r in make(i, j, s)]
+    require_disjoint_selection(hh, training)
+    return hh, training
 
 
 def prepare(fr):
-    # Feature caches are indexed by position in frames.json. Never reuse with new frames.
-    for d in ("features", "matches", "matches-split"):
-        if (W / d).exists():
-            shutil.rmtree(W / d)
-    (W / "features").mkdir(parents=True)
+    # Only called inside a fresh, request-bound child context.
+    if (W / "frames.json").exists():
+        raise ValueError("context has already prepared frames")
+    masks()
+    bind_frames(CONFIG, W, fr, create=True)
+    (W / "features").mkdir()
     write(W / "frames.json", fr)
     with ThreadPoolExecutor(4) as pool:
-        list(
-            pool.map(
-                extract,
-                [(k, c, n) for k, f in enumerate(fr) for c, n in enumerate(f["ns"])],
-            )
-        )
+        list(pool.map(extract, [(k, c, n) for k, f in enumerate(fr) for c, n in enumerate(f["ns"])]))
     match(fr)
+
+
+def run_context(spec, frames, purpose):
+    """Isolate panel identities/config/caches from every other fit and panel."""
+    parent = W / "bound-contexts"
+    parent.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="panel-" if purpose == "fixed_rig_verification" else "refit-", dir=parent))
+    explicit = None
+    if purpose == "self_calibration":
+        config_path = os.environ.get("CALIB_CONFIG")
+        if not config_path:
+            raise ValueError("refit requires explicit CALIB_CONFIG vehicle priors")
+        explicit = read(config_path)
+    request = write_context(root, Path.cwd(), HOME / "calib/masks", spec, frames, purpose, explicit)
+    env = dict(os.environ, RS=str(root), RS_INSTALL=str(HOME), CALIB_CONFIG=str(root / "calibration-config.json"), PYTHONPATH=str(HOME))
+    env.pop("CALIB_PROFILE", None)
+    request_sha256 = hashlib.sha256(request.read_bytes()).hexdigest()
+    binding = read(request)
+    with (root / "execution.log").open("w") as log:
+        subprocess.run([sys.executable, __file__, "bound-context", str(request), request_sha256], cwd=root,
+                       env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+    result = read(root / "result.json")
+    validate_context_result(result, binding, request_sha256)
+    return result
+
+
+def validate_context_result(result, request, request_sha256):
+    if (result.get("format") != "dashsplat-bound-calibration-result-v1"
+            or result.get("request_sha256") != request_sha256
+            or result.get("config_sha256") != request["config_sha256"]
+            or result.get("purpose") != request["purpose"]
+            or result.get("calibration_accepted") is not False
+            or result.get("rig_accepted") is not False):
+        raise ValueError("bound context result identity mismatch")
+
+
+def execute_context(request_path, expected_sha256):
+    if hashlib.sha256(Path(request_path).read_bytes()).hexdigest() != expected_sha256:
+        raise ValueError("bound context request changed")
+    request = read(request_path)
+    if request["format"] != "dashsplat-bound-calibration-context-v1":
+        raise ValueError("unknown bound context")
+    load_solver()
+    if request["config_sha256"] != CONFIG.sha256 or request["purpose"] != CONFIG.data.get("purpose", "self_calibration"):
+        raise ValueError("context configuration binding mismatch")
+    binlink(HOME / "work/calib/build/rig_ba", W / "build/rig_ba")
+    prepare(request["frames"])
+    if request["purpose"] == "fixed_rig_verification":
+        runs = []
+        for step in (.6, 1.3):
+            try:
+                runs.append(dict(value=frozen(request["spec"], step), start_spacing_m=step))
+            except (ValueError, IndexError, np.linalg.LinAlgError, cv.error) as e:
+                runs.append(dict(error=str(e), start_spacing_m=step))
+        result = dict(runs=runs)
+    else:
+        try:
+            result = dict(candidate=candidate_in_context(request["spec"]))
+        except (IndexError, ValueError, np.linalg.LinAlgError, cv.error) as e:
+            result = dict(error=str(e))
+    result.update(format="dashsplat-bound-calibration-result-v1", purpose=request["purpose"],
+                  config_sha256=CONFIG.sha256, request_sha256=expected_sha256, calibration_accepted=False, rig_accepted=False)
+    write("result.json", result)
 
 
 def frozen(spec, step):
@@ -226,22 +301,20 @@ def check(spec, panels, matched=None):
     checks = []
     warnings = []
     for panel in panels:
-        prepare(panel)
+        response = run_context(spec, panel, "fixed_rig_verification")
         runs = []
-        for i, step in enumerate((0.6, 1.3)):
-            try:
-                r = frozen(spec, step)
-            except (ValueError, IndexError, np.linalg.LinAlgError, cv.error) as e:
-                warnings.append(
-                    f"{panel[0]['t']:.2f}s, spacing {step}: insufficient visual support ({e})"
-                )
+        for i, item in enumerate(response["runs"]):
+            step = item["start_spacing_m"]
+            if "error" in item:
+                warnings.append(f"{panel[0]['t']:.2f}s, spacing {step}: insufficient visual support ({item['error']})")
                 continue
+            r = item["value"]
             ids = r.pop("target_rows")
             for c, es in r["transfer"].items():
                 combined[i][c].extend(es)
                 med = float(np.median(es)) if es else None
                 if matched is not None:
-                    matched[i][c].update(zip(ids[c], es))
+                    matched[i][c].update(zip(map(tuple, ids[c]), es))
                 r["transfer"][c] = dict(count=len(es), median_px=med)
                 if med is not None and med > (5 if c == "front" else 3):
                     warnings.append(
@@ -291,7 +364,7 @@ def check(spec, panels, matched=None):
     )
 
 
-BASELINE = Path(__file__).with_name("rig-baseline.json")
+BASELINE = Path(os.environ.get("RIG_BASELINE_PATH", Path(__file__).with_name("rig-baseline.json")))
 
 
 def rig_hash():
@@ -303,7 +376,14 @@ def baseline():
     from transactions import atomic_json, identity, lock
 
     # Disjoint from the original rig solve, its scale test and the requested proof.
-    windows = [(115, 145), (161, 191), (329, 359)]
+    import json
+    window_path = os.environ.get("RIG_BASELINE_WINDOWS")
+    output_path = os.environ.get("RIG_BASELINE_OUTPUT")
+    if not window_path or not output_path:
+        raise ValueError("baseline requires explicit RIG_BASELINE_WINDOWS JSON and RIG_BASELINE_OUTPUT")
+    windows = json.loads(Path(window_path).read_text())
+    if not windows or any(len(v) != 2 or not np.isfinite(v).all() or v[0] >= v[1] for v in windows) or any(a[1] >= b[0] for a,b in zip(windows,windows[1:])):
+        raise ValueError("baseline windows must be finite, increasing and disjoint")
     rows = []
     with lock(
         HOME / "work/locks/reconstruction.lock",
@@ -362,7 +442,7 @@ def baseline():
         if sum(c in r["lens_px"] for r in rows) >= 2
     }
     atomic_json(
-        BASELINE,
+        Path(output_path),
         dict(
             rig_sha256=rig_hash(),
             reference="calibrated HW4 drive, native exposures and telemetry only",
@@ -424,7 +504,13 @@ def paired(a, b, spec):
 
 
 def candidate(old, train):
-    prepare(sorted(train, key=lambda r: r["t"]))
+    result = run_context(old, sorted(train, key=lambda r: r["t"]), "self_calibration")
+    if "error" in result:
+        raise RefitRejected("refit context rejected: " + result["error"])
+    return result
+
+
+def candidate_in_context(old):
     s = Scene()
     s.run()
     measure(s)
@@ -469,7 +555,14 @@ def run():
     shutil.copytree(HOME / "calib/masks", "calib/masks", dirs_exist_ok=True)
     report = dict(mode=mode, selected="stored", warnings=[])
     file = W / "verification.json"
-    if mode != "stored":
+    if mode == "stored":
+        report.update(
+            installed_rig_sha256=rig_hash(),
+            validation_performed=False,
+            baseline_used=False,
+            note="Explicit supplied-rig copy; no independent calibration validation was performed.",
+        )
+    else:
         base = read(BASELINE)
         if base["rig_sha256"] != rig_hash():
             raise ValueError(
@@ -510,19 +603,25 @@ def run():
                 )
             else:
                 try:
-                    fit = candidate(old, train)
+                    candidate_result = candidate(old, train)
+                    fit = candidate_result["candidate"]
+                    report["refit_context"] = {k:candidate_result[k] for k in ("config_sha256", "request_sha256")}
                     fresh = target_map()
                     q = check(fit, hh, fresh)
                     ok, scores = paired(held, fresh, old)
                     report.update(refit_measurements=q, paired_scores=scores)
                     if ok and not gross(q, base, fit):
-                        saved = dict(saved, cameras=fit)
+                        saved = dict(saved, cameras=fit,
+                            parent_calibration_config_sha256=saved.get("config_sha256"),
+                            config_sha256=candidate_result["config_sha256"],
+                            calibration_accepted=False, rig_accepted=False,
+                            metric_accuracy_validated=False)
                         report["selected"] = "refit"
                     else:
                         report["warnings"].append(
                             "refit did not improve paired held-out evidence; retained stored rig"
                         )
-                except (IndexError, ValueError, np.linalg.LinAlgError, cv.error) as e:
+                except RefitRejected as e:
                     report["warnings"].append(
                         f"refit rejected: {e}; retained stored rig"
                     )
@@ -532,7 +631,9 @@ def run():
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "baseline":
+    if sys.argv[1] == "bound-context":
+        execute_context(sys.argv[2], sys.argv[3])
+    elif sys.argv[1] == "baseline":
         baseline()
     elif sys.argv[1] == "reference-panel":
         W.mkdir(parents=True, exist_ok=True)

@@ -42,6 +42,26 @@ are installed. The Model 3 footage selection, priors and masks in `pipeline/cali
 different vehicle. A successful ingest is not a 3D preview. Synthetic regressions run with
 `python -m unittest pipeline.run.test_raw`.
 
+After reviewing and installing a vehicle-specific rig, `--rig stored` explicitly consumes that supplied
+`RS_INSTALL/calib/rig.json` and its masks. It does not load calibration bootstrap configuration or the
+author's `rig-baseline.json`, and it performs no independent calibration validation. The copy preserves
+the rig's provenance and acceptance flags; its stage receipt records the installed rig hash and the
+absence of validation. Keep the original calibration evidence and hash alongside the installed bundle.
+The default `--rig verify` remains a separate check requiring a baseline bound to that exact rig.
+Set `RIG_BASELINE_PATH` for an external baseline. Verification panels use fresh isolated caches,
+exact native exposure identities and generated fixed-rig-only configurations; neither `CALIB_CONFIG`
+nor a legacy profile supplies camera guesses to that check. The supported fixed lens restriction
+remains OPENCV_FISHEYE with k3/k4 and front k2 zero. A camera block is never refined in verification.
+
+`--rig refit` additionally requires an explicit self-calibration `CALIB_CONFIG` with the vehicle's
+nominal priors, masks and ground ROI. The runner's original telemetry-only sampler defines its
+training windows; those derived windows are recorded in a fresh config, while the explicit optical,
+mount and uncertainty inputs remain unchanged. External baseline/config/mask bytes participate in
+the calibration stage cache key. No measured physical accuracy is inferred from a passed check.
+To build a new baseline, supply a JSON list of prospectively selected disjoint time intervals via
+`RIG_BASELINE_WINDOWS` and an explicit `RIG_BASELINE_OUTPUT`; there are no automatic author-drive
+window choices. No baseline is automatically published or substituted for an existing rig.
+
 ## Stage inventory (before implementation)
 
 Paths below are relative to the selected drive workspace, except **installation** (Studio's existing RS directory). A path in a script is not evidence that its contents can be shared across drives.
@@ -88,6 +108,8 @@ Requirements: complete six-file minute groups of the calibrated HW4 dimensions, 
 Repeat the **same source path, name and window** to resume. `--only` checks prerequisites and runs just that stage if stale; `--from` forces that stage and the rest of the selected tier. Valid prerequisite outputs are reused across tiers. A changed source file (path, size, mtime) or time window gets a new private workspace. Source changes, missing outputs and changed output signatures invalidate dependent stages; an invalid stage starts a private APFS generation without its stale intermediates. Each producer writes there first. The runner checks its output contract, hashes the output bytes, durably records `prepared`, then renames a temporary symlink over the active workspace pointer. A crash before `prepared` leaves only private partial files; a crash at the rename is recovered by revalidating the prepared generation. Prior generations, uncommitted attempts and releases use disk space. Failed stages can be replayed without manually picking frames or rebuilding caches.
 
 Output: `$RS/work/drives/<name>/manifest.json`, per-attempt logs in `logs/` and per-generation artifacts. The manifest records options, stage command, logged nested commands, timestamps, duration excluding queue time, input and output signatures, and source-code digest. `waiting` includes the external Python PIDs. Non-light stages take an OS lock in `$RS/work/locks/reconstruction.lock` and wait without starting their model. Its JSON owner records PID, process start, kernel boot time, drive and stage. The stage child inherits the lock while it runs. When an owner dies or the Studio reboots, the kernel releases the lock; the next holder records the stale owner and reuses the same lock file. Do not delete it. After a reboot, rerun the same command. Raw inventory and single-thread decoding can run while GPU work is queued. Separate releases are assembled and cached away from the host directory. Only after validating the scene is the host's `scene/<name>` symlink swapped; the runner checks the index, viewer HTML, manifests, an atlas texture and a binary tile over HTTP. On failure it restores the previous pointer. The link is printed on successful publication. `RS_VIEWER_URL` overrides the viewer host (default `http://127.0.0.1:8090`; the author set it to the Studio's LAN host); `RS_INSTALL` overrides the installation path (default: the checkout).
+
+If a sandbox denies `ps`, the runner warns once and continues using the kernel lock. Process-start metadata may be absent, and advisory detection of legacy jobs outside that lock (including clip-repair priority) is unavailable. Coordinate those jobs externally; an unavailable scan does not establish that the hardware is idle.
 
 ### What's automatic, and which result it builds
 

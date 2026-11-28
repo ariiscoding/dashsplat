@@ -9,6 +9,10 @@ def align(s):
     ego = Y @ Rot.from_rotvec(s.dtfr[:, :3]).as_matrix()
     t = np.pad(s.base[:, :2], ((0, 0), (0, 1))) + s.dtfr[:, 3:]
     gr = json.load(open(s.w / "ground.json"))
+    if gr.get("config_sha256") != s.config.sha256:
+        raise ValueError("ground estimate belongs to a different calibration config")
+    if not gr.get("accepted") or gr.get("height") is None:
+        raise ValueError("alignment requires a supported ground estimate")
     height = gr["height"]
     # Mid-arc lateral slip ≈ dx * delta_heading - dyaw * forward distance.
     # Find the reference that has zero lateral motion through a turn; select
@@ -31,7 +35,7 @@ def align(s):
         f_scale=0.018,
     ).x
     # Road fixes height, not mount roll/pitch: a narrow rear strip has poor
-    # roll observability and individual roads can bank. Keep the measured
+    # roll observability and individual roads can bank. Keep the estimated
     # up from the motion plane. Do not impose mirror rotations or baselines.
     # A gauge change does not move a single camera relative to the other five.
     # The rear glass cannot lie behind the rearmost bumper plane. If the visual
@@ -42,7 +46,8 @@ def align(s):
     pp = p @ axes
     cy = np.mean(pp[2:, 1])
     raw = pp[1, 0] - fit[0]
-    cx = min(fit[0], pp[1, 0] + 0.977)
+    bound = s.config.data["alignment"]["rear_overhang_bound_m"]
+    cx = fit[0] if bound is None else min(fit[0], pp[1, 0] + bound)
     centre = np.array([cx, cy, height]) @ axes.T
     return (
         axes,
@@ -55,6 +60,9 @@ def align(s):
             x_axle_raw=float(fit[0]),
             x_axle_used=float(cx),
             rear_x_unconstrained=float(raw),
+            rear_overhang_bound_m=bound,
+            body_bound_active=bool(bound is not None and cx != fit[0]),
+            body_bound_provenance=s.config.data["alignment"]["bound_provenance"],
             yaw_deg=float(np.rad2deg(fit[1])),
             lateral_rms=float(
                 np.sqrt(np.mean((lateral + fit[0] * 2 * np.sin(dyaw / 2) - fit[1] * forward) ** 2))

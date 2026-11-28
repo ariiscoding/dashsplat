@@ -23,6 +23,33 @@ grid = accumulate_window(316, 326, tr, cell=0.02, save='road/example')
 
 See [REPORT.md](REPORT.md) for actual coverage, pair-level errors and the limits of the vertical gauge. Full-resolution Studio imagery is at `$RS/road/mosaics/{planar,offline-v1,causal-v1,offline,causal}/{park,turn,straight}/`.
 
+## Explicit vehicle body exclusion
+
+Set `BODY_ENVELOPE_CONFIG` to a private JSON file to supply the same body exclusion
+rectangle to road patch matching and native ground fusion. The required fields are
+`format: "dashsplat-body-envelope-v1"`, `coordinate_frame: "ego"`, `units: "m"`,
+finite numbers `x_min_m`, `x_max_m`, `y_min_m`, `y_max_m`, and a nonempty
+`provenance` string describing the source and limitations of these bounds.
+Each lower bound must be smaller than its upper bound. Coordinates use the
+supplied rig's ego origin, x forward and y left; asymmetric lateral bounds are
+supported. Bounds are strict: points exactly on an edge are not excluded by this
+rectangle. These are coarse body-exclusion inputs, not lens, mounting or metric
+calibration evidence. Keep actual vehicle values and derived products outside Git.
+
+Without an explicit file, each producer retains its historical defaults unchanged.
+With a file, malformed or missing input stops the stage rather than falling back.
+The matching workspace and exported scene record the effective envelope, source
+path and content hash in `body-envelope.json`. Nonempty patch-block caches require
+an existing matching receipt; changed, missing or malformed bindings stop before
+reuse. Use fresh scratch for historical unbound blocks or a changed envelope.
+Scene receipts are replaced atomically only after scene output, drive export and
+summary complete. A failed build keeps the prior receipt; this does not make
+standalone scene tile updates transactional. The normal drive runner includes
+that path/hash in road and ground cache identities. Rebuild the native library
+after updating source; an old library without the new per-instance setter is
+rejected when explicit bounds are requested. Existing native ABI entrypoints and
+the separate near-field distance exclusion remain unchanged.
+
 ## Whole-drive ground scenes
 
 On Studio, the two viewer roots are `$RS/scene/road-live-v1/` and `$RS/scene/road-stitched-v1/`. Open the root containing `map.json`; each tile is a binary little-endian 3DGS PLY in ENU metres. The live car follows the causal V2 poses and the stitched car follows the offline V2 poses. The 50 m tile grid is shared. Each record has a thin disc (8 mm normal sigma, tangent sigmas 18.18, 9.09 or 4.55 cm), opacity 0.88, SH DC colour and the seven viewer time fields.
