@@ -1058,7 +1058,7 @@ class App {
       else if (this.mode === "generative" && this.gen && !this.gen.ranges.some(([a, b]) => this.T >= a && this.T <= b))
         this.hud.setStatus(`Generated video: ${this.gen.ranges.map(([a, b]) => `${fmtT(a)}–${fmtT(b)}`).join(", ")}`);
       else if (this.mode === "generative" && this.gen?.predicted && this.gen.clip && !this.gen.hasMask) this.hud.setStatus("This clip has no provenance mask");
-      else this.hud.setStatus(this.surface ? "Observed surface preview · experimental camera poses" : this.sparsePreview ? "Sparse geometry preview · experimental camera poses" : "");
+      else this.hud.setStatus(this.surface || this.sparsePreview ? "Experimental geometry preview · experimental camera poses" : "");
       if (this.hud.statsVisible) {
         const s = this.tiles?.stats;
         this.hud.setStats(

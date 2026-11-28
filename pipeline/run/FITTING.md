@@ -1,5 +1,8 @@
 # Fixed-camera appearance experiment
 
+For a separate experiment that also optimizes geometry and point density, see
+[bounded multi-view geometry fitting](GEOMETRY_FITTING.md).
+
 `fixed_camera_fit.py` fits RGB, opacity, and bounded tangent footprint changes to
 existing measured Gaussian seeds. It preserves every centre, orientation, and
 normal thickness. It does not complete missing surfaces, calibrate a vehicle,
