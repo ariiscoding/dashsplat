@@ -87,6 +87,16 @@ remain linear. The viewer renders the materials unlit without adding lights or a
 Missing texture decodes fail explicitly. Capture waits for a mesh draw; that confirms rendering, not image
 coverage or reconstruction quality.
 
+A local patch can open with an inspection view instead of the vehicle chase camera. Add
+`inspectionCamera` to `map.json`, containing `eye`, `target`, and `up` arrays in display coordinates plus
+`fov` in vertical degrees. All vectors must be finite; eye and target must differ, and up must not be
+parallel to the viewing direction. The normal scene URL then selects **Inspect** automatically. Drag
+orbits the fixed target and wheel/pinch changes distance; the timeline does not move this camera.
+The View menu or keys `1` / `Esc` return to its initial view. `?cam=chase` explicitly selects the usual
+chase camera, and scenes without this metadata keep their previous behavior. The orbit recorder uses
+the inspection target when one is declared. This camera describes a useful view, not a vehicle pose
+or evidence of reconstruction quality.
+
 The default scene is the newest `stitched-opt-vN`, its movers edition when there is one (`stitched-opt-v5-movers-v1`),
 with the textured ground on and photo layers off, starting at 109 s; then the newest `*live*` scene that has tiles,
 then `*stitch*`, then any with tiles.

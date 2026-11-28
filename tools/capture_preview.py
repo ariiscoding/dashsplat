@@ -37,7 +37,11 @@ def capture_url(url, start, view):
     safe = {k: query[k][-1] for k in ("colour", "ground", "far") if k in query}
     safe.update(scene=scene, mode="stitched", t=str(start), paused="1", capture="1",
                 dpr="1", bare="1", car="0", ribbon="0", envcap="0", photo="off",
-                clouds="0", cam="map" if view == "map" else "chase")
+                clouds="0")
+    # An orbit uses the scene's declared inspection pivot when present. Explicit
+    # chase/map choices still select those views; older scenes default to chase.
+    if view in ("map", "chase"):
+        safe["cam"] = view
     return urlunsplit((parsed.scheme, parsed.netloc, "/", urlencode(safe), "")), scene
 
 

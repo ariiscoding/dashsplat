@@ -8,10 +8,11 @@ import * as THREE from "three";
 import type { DriveState } from "../scene/drive";
 import type { CamGeom } from "../scene/rig";
 import { CHASE, placeChase, type ChaseInputs } from "./chasePose";
+import { placeInspection, type InspectionCameraSpec } from "./inspection";
 
 export { CHASE };
 
-export type CamMode = "chase" | "map" | "cams" | "free";
+export type CamMode = "chase" | "map" | "cams" | "free" | "inspect";
 
 const D2R = Math.PI / 180;
 const damp = (dt: number, tau: number) => 1 - Math.exp(-dt / tau);
@@ -25,6 +26,17 @@ export class CameraController {
   private az = 0;
   private el = 0;
   private zoom = 1;
+  private inspection: InspectionCameraSpec | null = null;
+  get hasInspection() { return this.inspection !== null; }
+  setInspectionCamera(spec: InspectionCameraSpec | null) {
+    // Ordinary scenes never changed the current orbit when their drive loaded.
+    // Keep that behavior, including ?orbit offsets applied before metadata arrives.
+    if (!spec && !this.inspection) return;
+    this.inspection = spec;
+    this.az = this.el = 0;
+    this.zoom = 1;
+    if (!spec && this.mode === "inspect") this.setMode("chase");
+  }
   // map
   private mapH = 220;
   private pan = new THREE.Vector2();
@@ -58,6 +70,7 @@ export class CameraController {
   }
 
   setMode(m: CamMode) {
+    if (m === "inspect" && !this.inspection) return;
     if (m === "free" && this.mode !== "free") {
       this.freePos.copy(this.camera.position);
       const d = new THREE.Vector3();
@@ -127,9 +140,10 @@ export class CameraController {
       return;
     }
     const k = 1 / Math.max(320, Math.min(window.innerWidth, window.innerHeight));
-    if (this.mode === "chase") {
+    if (this.mode === "chase" || this.mode === "inspect") {
       this.az -= dx * k * 3.2;
-      this.el = THREE.MathUtils.clamp(this.el + dy * k * 2.2, -CHASE.elev + 3 * D2R, 72 * D2R - CHASE.elev);
+      this.el = this.mode === "inspect" ? THREE.MathUtils.clamp(this.el + dy * k * 2.2, -Math.PI, Math.PI) :
+        THREE.MathUtils.clamp(this.el + dy * k * 2.2, -CHASE.elev + 3 * D2R, 72 * D2R - CHASE.elev);
     } else if (this.mode === "map") {
       const s = (this.mapH * 1.6) / Math.max(320, window.innerHeight);
       this.pan.x -= dx * s;
@@ -156,12 +170,17 @@ export class CameraController {
 
   private applyZoom(f: number) {
     if (this.mode === "chase") this.zoom = THREE.MathUtils.clamp(this.zoom * f, 0.42, 2.8);
+    else if (this.mode === "inspect") this.zoom = THREE.MathUtils.clamp(this.zoom * f, 0.1, 4);
     else if (this.mode === "map") this.mapH = THREE.MathUtils.clamp(this.mapH * f, 35, 1600);
     else if (this.mode === "free") this.freePos.addScaledVector(this.camera.getWorldDirection(new THREE.Vector3()), (1 - f) * 25);
   }
 
   /** ground point the streaming should centre on, and how far it should reach */
   focus(st: DriveState): { x: number; y: number; radius: number; mapFog: boolean } {
+    if (this.mode === "inspect" && this.inspection) {
+      const p = this.inspection.target;
+      return { x: p[0], y: p[1], radius: Math.max(172, this.camera.position.distanceTo(this.camTarget) * 3), mapFog: false };
+    }
     if (this.mode === "map") {
       return { x: this.camTarget.x, y: this.camTarget.y, radius: THREE.MathUtils.clamp(this.mapH * 1.5, 160, 650), mapFog: true };
     }
@@ -184,7 +203,10 @@ export class CameraController {
     cam.aspect = aspect;
     const idle = !this.dragging && !this.hold && now - this.lastInteract > 1400;
 
-    if (this.mode === "chase") {
+    if (this.mode === "inspect" && this.inspection) {
+      this.camTarget.copy(placeInspection(cam, this.inspection, this.az, this.el, this.zoom));
+    } else if (this.mode === "chase") {
+      cam.up.set(0, 0, 1);
       if (idle) {
         const k = damp(dt, 0.5);
         this.az -= this.az * k;
@@ -224,6 +246,7 @@ export class CameraController {
         this.camTarget.copy(cam.position);
       }
     } else {
+      cam.up.set(0, 0, 1);
       const speed = (this.keys.has("shift") ? 40 : 12) * dt;
       const f = new THREE.Vector3(Math.cos(this.freeYaw) * Math.cos(this.freePitch), Math.sin(this.freeYaw) * Math.cos(this.freePitch), Math.sin(this.freePitch));
       const r = new THREE.Vector3(Math.sin(this.freeYaw), -Math.cos(this.freeYaw), 0);
@@ -238,7 +261,8 @@ export class CameraController {
       cam.lookAt(this.freePos.clone().add(f));
       this.camTarget.copy(this.freePos);
     }
-    cam.near = this.mode === "map" ? Math.max(1, this.mapH * 0.05) : this.mode === "cams" ? 0.05 : 0.3;
+    cam.near = this.mode === "map" ? Math.max(1, this.mapH * 0.05) : this.mode === "cams" ? 0.05 :
+      this.mode === "inspect" ? Math.max(0.001, Math.min(0.05, cam.position.distanceTo(this.camTarget) * 0.01)) : 0.3;
     cam.updateProjectionMatrix();
     cam.updateMatrixWorld();
   }

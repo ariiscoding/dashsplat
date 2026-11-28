@@ -124,6 +124,7 @@ export class Hud {
   private sceneUrl = "";
   private camMode: CamMode = "chase";
   private sparsePreview = false;
+  private inspectionAvailable = false;
 
   constructor(private readonly ev: HudEvents) {
     const r = this.root;
@@ -297,6 +298,7 @@ export class Hud {
     }
     const views: [string, string][] = [["chase", "Follow"], ["map", "Map"], ["free", "Free"]];
     if (!this.sparsePreview) views.splice(2, 0, ["cams", "Cameras"]);
+    if (this.inspectionAvailable) views.unshift(["inspect", "Inspect"]);
     seg(section("View"), views, this.camMode, (v) => this.ev.view(v as CamMode));
     seg(section("Colour"), [["natural", "Natural"], ["camera", "Camera"]], this.colourMode, (v) => this.ev.colour(v as "natural" | "camera"));
     const ps = section("Paint");
@@ -453,7 +455,7 @@ export class Hud {
     this.camMode = m;
     this.mapBtn.classList.toggle("on", m === "map");
     this.camBtn.classList.toggle("on", m === "cams");
-    this.camLabel.hidden = m !== "cams" && m !== "free";
+    this.camLabel.hidden = m !== "cams" && m !== "free" && m !== "inspect";
     this.camLabel.innerHTML = m === "cams" ? `<span class="arrow">‹</span><span>${label}</span><span class="arrow">›</span>` : `<span>${label}</span>`;
     this.renderMenu();
   }
@@ -462,8 +464,9 @@ export class Hud {
     this.status.classList.toggle("show", !!text);
   }
 
-  setSparsePreview(on: boolean) {
+  setSparsePreview(on: boolean, inspectionAvailable = false) {
     this.sparsePreview = on;
+    this.inspectionAvailable = inspectionAvailable;
     this.root.classList.toggle("sparse-preview", on);
     this.camBtn.style.display = on ? "none" : "";
     this.nightBtn.style.display = on ? "none" : "";

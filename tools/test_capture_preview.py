@@ -18,6 +18,9 @@ class CaptureBoundaryTests(unittest.TestCase):
         self.assertEqual(query["photo"], ["off"])
         self.assertEqual(query["capture"], ["1"])
         self.assertNotIn("generated", query)
+        self.assertNotIn("cam", query)  # orbit honors scene inspection metadata
+        chase, _ = capture_url("http://127.0.0.1/?scene=test", 0, "chase")
+        self.assertEqual(parse_qs(urlsplit(chase).query)["cam"], ["chase"])
 
     def test_remote_origin_and_scene_path_are_rejected(self):
         for url in ("https://example.com/?scene=test", "http://127.0.0.1:8090/?scene=../private",

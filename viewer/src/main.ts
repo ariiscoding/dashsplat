@@ -21,6 +21,7 @@ import { VEHICLE_OCCLUSION, VehicleKit } from "./render/vehicles";
 import { applyPath, parsePath, type CamPath } from "./camera/paths";
 import { Director } from "./render/director";
 import { CameraController, type CamMode } from "./camera/controller";
+import { validateInspectionCamera } from "./camera/inspection";
 import { chaseInputs, placeChase } from "./camera/chasePose";
 import { Hud, type SceneEntry, type StreetEntry } from "./ui/hud";
 
@@ -304,10 +305,7 @@ class App {
     if (["memory", "stitched", "generative"].includes(params.get("mode") ?? "")) this.setMode(params.get("mode") as ViewMode);
     this.hud.setOverlay(this.overlay);
     if (params.get("cam")) this.ctl.setMode(params.get("cam") as CamMode);
-    if (params.get("orbit")) {
-      const [a, e, z] = params.get("orbit")!.split(",").map(Number);
-      this.ctl.setOrbit(a || 0, e || 0, z || 1);
-    }
+    this.applyOrbitParam();
     if (params.get("stats") === "1") this.hud.toggleStats();
 
     window.addEventListener("resize", () => this.resize());
@@ -347,6 +345,11 @@ class App {
   private resize() {
     this.needsResize = true;
   }
+  private applyOrbitParam() {
+    if (!params.get("orbit")) return;
+    const [a, e, z] = params.get("orbit")!.split(",").map(Number);
+    this.ctl.setOrbit(a || 0, e || 0, z || 1);
+  }
   private needsResize = true;
   private applySize() {
     this.needsResize = false;
@@ -365,8 +368,8 @@ class App {
     else if (k === "ArrowRight") { this.seek(this.T + (e.shiftKey ? 30 : 5)); e.preventDefault(); }
     else if (k === "ArrowUp") { this.setRate(RATES[Math.min(RATES.length - 1, RATES.indexOf(this.rate) + 1)]); e.preventDefault(); }
     else if (k === "ArrowDown") { this.setRate(RATES[Math.max(0, RATES.indexOf(this.rate) - 1)]); e.preventDefault(); }
-    else if (k === "1") this.ctl.setMode("chase");
-    else if (k === "2") this.ctl.setMode(this.ctl.mode === "map" ? "chase" : "map");
+    else if (k === "1") this.ctl.setMode(this.ctl.hasInspection ? "inspect" : "chase");
+    else if (k === "2") this.ctl.setMode(this.ctl.mode === "map" ? this.ctl.hasInspection ? "inspect" : "chase" : "map");
     else if (k === "3") this.cycleCamera();
     else if (k === "4") this.ctl.setMode("free");
     else if (free) return;
@@ -375,7 +378,7 @@ class App {
     else if (k === "k" || k === "K") this.setMode("stitched");
     else if (k === "n" || k === "N") this.toggleNight();
     else if (k === "f" || k === "F") this.hud.toggleStats();
-    else if (k === "Escape") this.ctl.setMode("chase");
+    else if (k === "Escape") this.ctl.setMode(this.ctl.hasInspection ? "inspect" : "chase");
   }
 
   private cycleCamera(enterOnly = false) {
@@ -403,7 +406,7 @@ class App {
       return;
     }
     const g = this.rigCams[this.ctl.camIndex % Math.max(1, this.rigCams.length)];
-    const label = m === "cams" ? `${CAMERA_LABELS[g?.name] ?? g?.name} camera · ${this.ctl.camIndex + 1}/${this.rigCams.length}` : m === "free" ? "Free camera · drag to look, WASD QE to move · Esc" : "";
+    const label = m === "cams" ? `${CAMERA_LABELS[g?.name] ?? g?.name} camera · ${this.ctl.camIndex + 1}/${this.rigCams.length}` : m === "free" ? "Free camera · drag to look, WASD QE to move · Esc" : m === "inspect" ? "Inspect · drag to orbit, scroll to zoom" : "";
     this.hud.setCamMode(m, label);
     this.car.visible = m !== "cams" && !this.sparsePreview;
     this.dirtyParams = true;
@@ -445,7 +448,14 @@ class App {
       loadDrive(base + "drive.json").catch((e): Drive | null => { console.error(e); return null; }),
       fetchJson<MapJson>(base + "map.json"),
     ]);
-    const sparsePreview = map?.kind === "sparse-preview" || !!map?.surface;
+    let inspection;
+    try {
+      inspection = validateInspectionCamera(map?.inspectionCamera);
+    } catch (error) {
+      this.hud.setLoading(error instanceof Error ? error.message : "Invalid inspection camera");
+      return;
+    }
+    const sparsePreview = map?.kind === "sparse-preview" || !!map?.surface || !!inspection;
     const rig = sparsePreview ? null : await fetchJson<RigJson>(base + "rig.json");
     // compact tile cache (tools/build-tile-cache.ts), only worth probing when there are tiles; it also records
     // whether the scene has objects.json, which saves a 404 on scenes without movers
@@ -496,7 +506,12 @@ class App {
     const drive = driveRes;
     this.drive = drive;
     this.sparsePreview = sparsePreview;
-    this.hud.setSparsePreview(this.sparsePreview);
+    this.ctl.setInspectionCamera(inspection);
+    this.hud.setSparsePreview(this.sparsePreview, !!inspection);
+    if (inspection && (!params.has("cam") || params.get("cam") === "inspect")) this.ctl.setMode("inspect");
+    // Selecting a new inspection pivot resets the interactive orbit. Reapply an
+    // explicit URL orbit only after its scene camera has been initialized.
+    if (inspection) this.applyOrbitParam();
     this.hud.setReconstructionQuality(map?.quality);
     // A sparse reconstruction has camera poses, but no validated vehicle rig.
     // In particular, never silently draw the default Model 3 camera placements.
