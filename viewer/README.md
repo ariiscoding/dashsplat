@@ -22,6 +22,21 @@ bun run build                                # type-check + production build
 ```
 
 The dev server serves the repo-root `scenes/` folder at `/scenes` and lists scenes at `/scenes/index.json`.
+Set `RS_SCENES` to an absolute directory outside the checkout to keep private scenes separate:
+
+```sh
+npm install --ignore-scripts --no-audit --no-fund --package-lock=false
+npm run build
+RS_SCENES=/private/local/scenes npm run preview -- --host 127.0.0.1 --port 8090
+```
+
+A `map.json` with `"kind": "sparse-preview"` displays triangulated feature points as a diagnostic
+geometry preview. It uses the scene's reconstructed camera path for navigation and playback. It does
+not substitute the default Model 3 rig, display an ego vehicle, infer a road surface, or show the
+synthetic vehicle-state HUD. Free camera, map and orbit controls remain available; the camera-rig view is
+disabled. `pipeline/run/sparse_export.py` writes this format and a `provenance.json` describing lens
+coverage, scale and limitations. This sparse point display is not a trained Gaussian-splat reconstruction.
+
 The default scene is the newest `stitched-opt-vN`, its movers edition when there is one (`stitched-opt-v5-movers-v1`),
 with the textured ground on and photo layers off, starting at 109 s; then the newest `*live*` scene that has tiles,
 then `*stitch*`, then any with tiles.

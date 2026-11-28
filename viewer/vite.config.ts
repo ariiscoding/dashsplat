@@ -6,7 +6,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // the repo-root scenes/ folder is served at /scenes (dev and preview); /scenes/index.json lists the scenes
-const SCENES = path.resolve(HERE, "../scenes");
+const SCENES = process.env.RS_SCENES ? path.resolve(process.env.RS_SCENES) : path.resolve(HERE, "../scenes");
 
 const TYPES: Record<string, string> = {
   ".json": "application/json",

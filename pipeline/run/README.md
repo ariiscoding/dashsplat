@@ -21,6 +21,27 @@ address. To run it elsewhere:
   measured on the author's car.
 - `install.sh` copies the runner to a second machine with `ferry`; you do not need it.
 
+### Check new footage before calibration
+
+Inventory and ingest can run without `calib/rig.json`. Without a rig, inventory checks the six documented
+HW4 camera names and image sizes, H.264 video, and usable Tesla telemetry in every stream. This verifies
+the input format only; it does not establish camera intrinsics, mounting positions or body masks.
+
+Keep `RS_INSTALL` in a private local directory outside the checkout when working with private footage.
+That directory needs `.venv` with `av`, `opencv-python-headless`, `numpy` and `pillow`, plus a `pipeline`
+symlink to this checkout's `pipeline` directory. Run the same source, name and window for both steps:
+
+```sh
+export RS_INSTALL=/private/local/dashsplat
+"$RS_INSTALL/.venv/bin/python" pipeline/run/drive.py run /private/local/clips --name new-drive --window 0 20 --only inventory
+"$RS_INSTALL/.venv/bin/python" pipeline/run/drive.py run /private/local/clips --name new-drive --window 0 20 --only ingest
+```
+
+The next stage stops with a calibration requirement until a rig and masks derived for the actual vehicle
+are installed. The Model 3 footage selection, priors and masks in `pipeline/calib` need adaptation for a
+different vehicle. A successful ingest is not a 3D preview. Synthetic regressions run with
+`python -m unittest pipeline.run.test_raw`.
+
 ## Stage inventory (before implementation)
 
 Paths below are relative to the selected drive workspace, except **installation** (Studio's existing RS directory). A path in a script is not evidence that its contents can be shared across drives.

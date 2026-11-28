@@ -51,6 +51,10 @@ def main():
     elif stage == "ingest":
         ingest()
     else:
+        if stage == "calibration":
+            from drive import require_calibration_bundle
+
+            require_calibration_bundle()
         reconstruct(stage)
 
 

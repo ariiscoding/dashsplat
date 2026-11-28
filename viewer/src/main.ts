@@ -128,6 +128,8 @@ class App {
   private overlay: Overlay = (["auto", "car", "path", "none"].includes(params.get("overlay") ?? "") ? params.get("overlay") : "auto") as Overlay;
   /** no car, shadow or path (for recording reference renders of the chase view) */
   private readonly bare = params.get("bare") === "1";
+  /** Diagnostic feature geometry: no implied vehicle calibration or synthetic road. */
+  private sparsePreview = false;
   private path?: PathViz;
   private frustums?: Frustums;
   private rigCams: CamGeom[] = cameraGeometry(defaultRig());
@@ -373,6 +375,7 @@ class App {
   }
 
   private cycleCamera(enterOnly = false) {
+    if (!this.rigCams.length) return;
     if (this.ctl.mode !== "cams" || enterOnly) {
       this.ctl.camIndex = 0;
       this.ctl.setMode("cams");
@@ -385,15 +388,20 @@ class App {
   }
   private stepCamera(d: number) {
     const n = this.rigCams.length;
+    if (!n) return;
     this.ctl.camIndex = (this.ctl.camIndex + d + n) % n;
     this.onCamMode(this.ctl.mode);
   }
 
   private onCamMode(m: CamMode) {
+    if (m === "cams" && !this.rigCams.length) {
+      this.ctl.setMode("chase");
+      return;
+    }
     const g = this.rigCams[this.ctl.camIndex % Math.max(1, this.rigCams.length)];
     const label = m === "cams" ? `${CAMERA_LABELS[g?.name] ?? g?.name} camera · ${this.ctl.camIndex + 1}/${this.rigCams.length}` : m === "free" ? "Free camera · drag to look, WASD QE to move · Esc" : "";
     this.hud.setCamMode(m, label);
-    this.car.visible = m !== "cams";
+    this.car.visible = m !== "cams" && !this.sparsePreview;
     this.dirtyParams = true;
     this.tiles?.update(this.st?.x ?? 0, this.st?.y ?? 0, this.T, 200, this.mode === "stitched", performance.now(), true);
   }
@@ -429,18 +437,19 @@ class App {
     const base = sceneUrl(url);
     const token = ++this.lastSceneLoad;
     this.hud.setLoading("Loading drive…");
-    const [driveRes, rig, map] = await Promise.all([
+    const [driveRes, map] = await Promise.all([
       loadDrive(base + "drive.json").catch((e): Drive | null => { console.error(e); return null; }),
-      fetchJson<RigJson>(base + "rig.json"),
       fetchJson<MapJson>(base + "map.json"),
     ]);
+    const sparsePreview = map?.kind === "sparse-preview";
+    const rig = sparsePreview ? null : await fetchJson<RigJson>(base + "rig.json");
     // compact tile cache (tools/build-tile-cache.ts), only worth probing when there are tiles; it also records
     // whether the scene has objects.json, which saves a 404 on scenes without movers
-    const rsb = map?.tiles?.length ? await fetchJson<RsbIndex & { objects?: boolean; generated?: boolean; photo?: boolean; ground?: boolean }>(base + "rsb/index.json") : null;
+    const rsb = !sparsePreview && map?.tiles?.length ? await fetchJson<RsbIndex & { objects?: boolean; generated?: boolean; photo?: boolean; ground?: boolean }>(base + "rsb/index.json") : null;
     const [objectsJson, generated] = await Promise.all([
-      !rsb || rsb.objects ? fetchJson<ObjectsJson>(base + "objects.json") : null,
+      !sparsePreview && (!rsb || rsb.objects) ? fetchJson<ObjectsJson>(base + "objects.json") : null,
       // ?generated=<url of a generated.json> tries a clip on any scene before it is attached (files relative to it)
-      params.get("generated") ? fetchJson<GeneratedJson>(params.get("generated")!) : !rsb || rsb.generated !== false ? fetchJson<GeneratedJson>(base + "generated.json") : null,
+      sparsePreview ? null : params.get("generated") ? fetchJson<GeneratedJson>(params.get("generated")!) : !rsb || rsb.generated !== false ? fetchJson<GeneratedJson>(base + "generated.json") : null,
     ]);
     if (token !== this.lastSceneLoad) return;
     if (!driveRes) {
@@ -475,10 +484,17 @@ class App {
 
     const drive = driveRes;
     this.drive = drive;
-    const rigJson = rig ?? defaultRig();
+    this.sparsePreview = sparsePreview;
+    this.hud.setSparsePreview(this.sparsePreview);
+    // A sparse reconstruction has camera poses, but no validated vehicle rig.
+    // In particular, never silently draw the default Model 3 camera placements.
+    const rigJson = this.sparsePreview ? { cameras: {} } : rig ?? defaultRig();
     this.rigCams = cameraGeometry(rigJson);
     this.frustums = new Frustums(rigJson);
     this.car.root.add(this.frustums.group);
+    this.sky.mesh.visible = !this.sparsePreview;
+    this.apron.mesh.visible = !this.sparsePreview;
+    this.onCamMode(this.ctl.mode);
     const turns = findTurns(drive);
     this.path = new PathViz(drive, turns);
     this.scene.add(this.path.ribbon, this.path.chevrons, this.path.route);
@@ -520,7 +536,7 @@ class App {
       this.gen = new Generative(gp ? new URL(".", new URL(gp, location.href)).href : base, generated);
       this.gen.predicted = params.get("predicted") === "1";
     }
-    const atlas = !rsb || rsb.ground !== false ? await GroundAtlas.load(base, this.G, this.renderer.capabilities.getMaxAnisotropy()) : null;
+    const atlas = !sparsePreview && (!rsb || rsb.ground !== false) ? await GroundAtlas.load(base, this.G, this.renderer.capabilities.getMaxAnisotropy()) : null;
     if (token !== this.lastSceneLoad) {
       atlas?.dispose();
       return;
@@ -549,14 +565,14 @@ class App {
     const pp = params.get("photo");
     const mapPhoto = (map as (MapJson & { photo?: string }) | null)?.photo;
     const ref = (v: string) => (/\.json$|\//.test(v) ? new URL(v, new URL(base, location.href)).href : `/scenes/${v}/ibr.json`);
-    const photoUrl = pp ? (/^(off|none|0)$/i.test(pp) ? null : ref(pp)) : mapPhoto ? ref(mapPhoto) : !rsb || rsb.photo !== false ? base + "ibr.json" : null;
+    const photoUrl = sparsePreview ? null : pp ? (/^(off|none|0)$/i.test(pp) ? null : ref(pp)) : mapPhoto ? ref(mapPhoto) : !rsb || rsb.photo !== false ? base + "ibr.json" : null;
     let photo = photoUrl ? await PhotoLayers.load(photoUrl, drive, base + "drive.json", this.G) : null;
     const sceneName = base.replace(/^\/scenes\/|\/$/g, "");
     const optimised = /^stitched-opt-/.test(sceneName);
     this.far = optimised ? { h0: FAR_OPT[0], h1: FAR_OPT[1], hs: FAR_OPT[2], band: FAR_OPT[3] } : { h0: 50, h1: 140, hs: 1, band: 0.16 };
     this.ctl.reach = optimised ? { radius: this.far.h1 + 20, ahead: 35 } : { radius: 172, ahead: 25 };
     this.sky.material.uniforms.band.value = this.far.band;
-    if (!photo && !pp && map?.tiles?.length && /^(stitched-opt-|live-)/.test(sceneName)) photo = await this.autoPhoto(drive);
+    if (!sparsePreview && !photo && !pp && map?.tiles?.length && /^(stitched-opt-|live-)/.test(sceneName)) photo = await this.autoPhoto(drive);
     if (token !== this.lastSceneLoad) {
       photo?.dispose();
       return;
@@ -590,7 +606,7 @@ class App {
     if (this.mode === "generative" && !this.gen?.count) this.setMode("live");
     // default start: leaving the car park, just after 80 s parked at the drive-through; optimised scenes (and
     // photo layers) start out of the turn, onto the straight past the brick office
-    let t0 = params.has("t") ? Number(params.get("t")) : optimised ? 109 : this.photo ? this.photo.interval[0] + 16 : 90;
+    let t0 = params.has("t") ? Number(params.get("t")) : this.sparsePreview ? drive.t[0] : optimised ? 109 : this.photo ? this.photo.interval[0] + 16 : 90;
     // a generated clip starting within a few seconds of the default start: open on it, in Generative mode (as
     // when one covers the start time)
     const clipStart = this.gen?.ranges.find(([a, b]) => a > t0 && a <= t0 + 6 && b > a + 2)?.[0];
@@ -784,6 +800,7 @@ class App {
       day.b + (0.065 - day.b) * this.night,
     );
     if (this.director) this.fogColor.lerp(this.director.dark, this.director.darkness);
+    if (this.sparsePreview) this.fogColor.setRGB(0.045, 0.055, 0.07);
     this.renderer.setClearColor(this.fogColor);
     this.sky.setFog(this.fogColor);
     const focus = pathFocus ?? this.ctl.focus(st);
@@ -791,7 +808,7 @@ class App {
     const G = this.G;
     G.T.value = this.T;
     // grade toggle eases; the apron and environment follow the graded road colour
-    const gTarget = this.colourMode === "natural" ? 1 : 0;
+    const gTarget = !this.sparsePreview && this.colourMode === "natural" ? 1 : 0;
     if (this.gradeAmt !== gTarget) {
       this.gradeAmt += (gTarget - this.gradeAmt) * (1 - Math.exp(-dt / 0.12));
       if (Math.abs(this.gradeAmt - gTarget) < 0.003) this.gradeAmt = gTarget;
@@ -816,6 +833,7 @@ class App {
       h1 += (118 - h1) * hazeOut;
     }
     G.fog.value.set(h0, h1, hs, hazeOut);
+    if (this.sparsePreview) G.fog.value.set(1e4, 1e4 + 1, 0, 0);
     // only over the photographed backdrop: trees and poles hand over to it from 38 to 72 m
     G.fog2.value.set(OBJ_FADE[0], OBJ_FADE[1], 0, 0);
     if (P.backdrop <= 0) G.fog2.value.set(1e4, 1e4 + 1, 0, 0);
@@ -896,11 +914,17 @@ class App {
     this.car.shadow.visible = this.ctl.mode !== "cams";
     if (!this.showCar) this.car.visible = false;
     if (!this.showRibbon && this.path) this.path.ribbon.visible = this.path.chevrons.visible = false;
-    if (this.bare) {
+    if (this.bare || this.sparsePreview) {
       this.car.visible = false;
       if (this.path) this.path.ribbon.visible = this.path.chevrons.visible = false;
       // a vehicle-free plate (as generated clips are made now)
       if (this.objects) this.objects.group.visible = this.objects.vehicles.visible = false;
+    }
+    if (this.sparsePreview) {
+      this.car.shadow.visible = false;
+      this.apron.mesh.visible = false;
+      this.puck.visible = false;
+      if (this.path) this.path.route.visible = false;
     }
 
     const aspect = this.root.clientWidth / Math.max(1, this.root.clientHeight);
@@ -937,7 +961,7 @@ class App {
       this.scene.environment = this.env.build(this.roadColour(), ...this.envParams());
       this.envMs += (this.env.ms - this.envMs) * 0.2;
     }
-    if (this.capture ? this.capture.envRequest : this.ctl.mode === "chase" && !this.bare && now - this.lastCapture > 250 && params.get("envcap") !== "0") {
+    if (!this.sparsePreview && (this.capture ? this.capture.envRequest : this.ctl.mode === "chase" && !this.bare && now - this.lastCapture > 250 && params.get("envcap") !== "0")) {
       if (this.capture) this.capture.envRequest = false;
       this.lastCapture = now;
       if (pathFocus && align < 0.5) {
@@ -987,7 +1011,7 @@ class App {
       else if (this.mode === "generative" && this.gen && !this.gen.ranges.some(([a, b]) => this.T >= a && this.T <= b))
         this.hud.setStatus(`Generated video: ${this.gen.ranges.map(([a, b]) => `${fmtT(a)}–${fmtT(b)}`).join(", ")}`);
       else if (this.mode === "generative" && this.gen?.predicted && this.gen.clip && !this.gen.hasMask) this.hud.setStatus("This clip has no provenance mask");
-      else this.hud.setStatus("");
+      else this.hud.setStatus(this.sparsePreview ? "Sparse geometry preview · experimental camera poses" : "");
       if (this.hud.statsVisible) {
         const s = this.tiles?.stats;
         this.hud.setStats(

@@ -1,0 +1,149 @@
+# Experimental local sparse preview
+
+`sparse.py` is a CPU-only fallback for a new six-camera drive with no validated
+vehicle rig. It triangulates photographic feature tracks with COLMAP, estimates
+image-camera parameters, and exports the largest connected reconstruction to the
+native orbitable viewer. The small markers are measured feature points, not
+trained Gaussian splats or dense surfaces. No Model 3 rig is loaded.
+
+This can establish that a recording supports a visual 3D reconstruction. It does
+not complete the production calibration, road, depth, masks or splat-fit stages.
+In particular, the exported camera path is not a vehicle axle pose. A low fitting
+error or participation by all six cameras is not held-out calibration validation.
+
+## Keep the data outside the checkout
+
+Use an explicitly private, local directory that is not cloud-synced. The pipeline
+writes decoded photographs, telemetry, a COLMAP database, camera parameters and
+scene geometry there. The SfM and export commands reject output paths inside the
+checkout, including symlinks that resolve into it. Their detailed logs may also
+contain camera parameters; keep those logs private. Do not commit or upload any
+of these files.
+
+Set up an isolated Python environment and an installation directory. The example
+paths are placeholders; use your own local paths. Dependencies are installed only
+in the selected virtual environment. PyCOLMAP 4.2.1 supplies its CPU reconstruction
+backend, so this preview does not need a system Ceres installation or GPU service.
+
+```sh
+export RS_INSTALL=/absolute/path/to/private-dashsplat
+export DASHSPLAT_CODE=/absolute/path/to/dashsplat
+umask 077
+mkdir -p "$RS_INSTALL/envs" "$RS_INSTALL/third_party"
+python3 -m venv "$RS_INSTALL/.venv"
+"$RS_INSTALL/.venv/bin/python" -m pip install \
+  pycolmap==4.2.1 av opencv-python-headless numpy scipy pillow
+ln -s "$DASHSPLAT_CODE/pipeline" "$RS_INSTALL/pipeline"
+```
+
+Stage one continuous unencrypted six-camera recording in `$RS_INSTALL/clips`.
+Use the regular runner to validate the roster, H.264 dimensions and Tesla SEI
+clock, then decode a moving window. Here `5 25` is only an example: choose an
+actual 20-second moving interval using that recording's telemetry.
+
+```sh
+cd "$DASHSPLAT_CODE"
+"$RS_INSTALL/.venv/bin/python" pipeline/run/drive.py run "$RS_INSTALL/clips" \
+  --name local-preview --window 5 25 --only inventory \
+  > "$RS_INSTALL/inventory.log" 2>&1
+"$RS_INSTALL/.venv/bin/python" pipeline/run/drive.py run "$RS_INSTALL/clips" \
+  --name local-preview --window 5 25 --only ingest \
+  > "$RS_INSTALL/ingest.log" 2>&1
+"$RS_INSTALL/.venv/bin/python" pipeline/run/drive.py status --name local-preview
+```
+
+The status command prints the active workspace. Its `data/drive` subdirectory is
+the input to the preview command. Keep source path, name and window unchanged
+when resuming ingest. Run SfM in a fresh directory each time; it does not resume a
+partially reconstructed database or overwrite an existing scene.
+
+```sh
+export DASHSPLAT_INGEST=/absolute/path/to/active-workspace/data/drive
+"$RS_INSTALL/.venv/bin/python" pipeline/run/sparse.py "$DASHSPLAT_INGEST" \
+  --work "$RS_INSTALL/sfm-attempt-1" \
+  --scene "$RS_INSTALL/scene/local-sparse" \
+  --window 5 25 --hz 1 --width 1000 --threads 6 --max-seconds 900 \
+  > "$RS_INSTALL/sfm-attempt-1.log" 2>&1
+```
+
+The time limit applies to incremental mapping, after feature extraction and
+matching. The default selection has up to 21 frames per camera for 20 seconds.
+Exhaustive matching cost grows approximately with the square of the image count.
+All image processing is local; this path downloads no neural weights.
+
+## Inspect the result locally
+
+`sfm-attempt-1/reconstruction-report.json` records selected and registered image
+counts, per-camera coverage, connected-component count and fitting error. Only
+the largest connected model is exported; disconnected components are not laid
+on top of one another. `scene/local-sparse/provenance.json` records the actual
+preview duration, reference camera, scale status and limitations.
+
+Build the viewer with its normal project dependencies, then serve the built
+viewer and the external scene directory on loopback:
+
+```sh
+cd "$DASHSPLAT_CODE/viewer"
+npm install
+npm run build
+RS_SCENES="$RS_INSTALL/scene" npm run preview -- --host 127.0.0.1 --port 8090 --strictPort
+```
+
+Open `http://127.0.0.1:8090/?scene=local-sparse&mode=stitched&paused=1`.
+The viewer recognizes `map.kind = "sparse-preview"`: it labels the scene as a
+sparse preview and omits the default vehicle rig and synthetic vehicle/road
+presentation. Drag to orbit, scroll to zoom, and use the timeline to inspect the
+registered reference-camera path. The viewer may cover less than the requested
+window if some images could not be registered.
+
+## What remains unverified
+
+- Focal length and distortion start from generic lens-model guesses and are fitted
+  from the selected images. There is no factory calibration, Model X mounting
+  measurement or validated rigid six-camera transform.
+- A short or mostly straight drive can leave camera parameters poorly constrained.
+  The reprojection error measures fit on used observations, not unseen accuracy.
+- Bodywork, moving vehicles and repeated textures can produce incorrect tracks.
+  This preview has no semantic masking or rolling-shutter compensation.
+- Scale is estimated from reference-camera travel versus speed telemetry only
+  when the exporter has enough consistent evidence. Otherwise the output uses
+  arbitrary SfM units. Even accepted telemetry scale has no metric accuracy claim.
+- Up is estimated from reconstructed camera orientation or the camera-path plane.
+  It is a display convention, not a measured road surface.
+- Holes and sparse point coverage are expected. The export does not invent road
+  surfaces, buildings or sky to fill them.
+
+To run the production pipeline, the first requirement is still a separately
+validated six-camera calibration and body masks for the actual vehicle. This
+preview's COLMAP model is evidence for further calibration work, not a replacement
+`calib/rig.json`.
+
+## Optional temporal stereo experiment
+
+`stereo_preview.py` can add photographic point measurements from consecutive
+images of one fitted side camera. It uses CPU SGBM stereo with the existing SfM
+poses and lens parameters. It requires a telemetry-scaled sparse scene and a
+non-collinear camera path to recover exactly the same display transform.
+
+```sh
+"$RS_INSTALL/.venv/bin/python" pipeline/run/stereo_preview.py \
+  --model "$RS_INSTALL/sfm-attempt-1/models/0" \
+  --images "$RS_INSTALL/sfm-attempt-1/images" \
+  --sparse-scene "$RS_INSTALL/scene/local-sparse" \
+  --out "$RS_INSTALL/scene/local-stereo" --camera left_pillar \
+  > "$RS_INSTALL/stereo.log" 2>&1
+```
+
+Use the selected model number from the reconstruction report; `0` above is only
+an example. This path currently supports a shared `SIMPLE_RADIAL` lens model.
+It rejects non-horizontal rectified baselines, invalid disparities, left/right
+disagreement over one pixel, large brightness disagreement, out-of-image samples,
+depths outside 2–90 estimated metres, and triangulation angles below 1.5 degrees.
+It then thins points into 15 cm voxels. Synthetic tests check both baseline signs,
+known-plane depth, and reconstruction-to-viewer alignment.
+
+These checks do not establish scene accuracy. Temporal stereo assumes static
+surfaces; moving objects and repeated patterns may still be incorrect. Its scale
+inherits the unvalidated sparse-camera solution. The viewer retains its sparse
+preview label and omissions; the output is a filtered point cloud, with no fitted
+surfaces, independent calibration validation, or generative filling.

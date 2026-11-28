@@ -118,6 +118,7 @@ export class Hud {
   private scenes: SceneEntry[] = [];
   private sceneUrl = "";
   private camMode: CamMode = "chase";
+  private sparsePreview = false;
 
   constructor(private readonly ev: HudEvents) {
     const r = this.root;
@@ -243,7 +244,7 @@ export class Hud {
 
   private renderTitles() {
     const label = this.mode === "live" && /stitch/i.test(this.sceneName) ? "Stitched" : MODE_LABEL[this.mode];
-    this.mTitle.textContent = `${this.city || "Drive"} · ${label}`;
+    this.mTitle.textContent = `${this.sparsePreview ? "Sparse geometry" : this.city || "Drive"} · ${label}`;
     this.mSub.innerHTML = `<span class="m-dot"></span><span>${this.sceneName.toUpperCase()}</span>`;
   }
 
@@ -285,9 +286,12 @@ export class Hud {
       }
       ps.append(g);
     }
-    seg(section("View"), [["chase", "Follow"], ["map", "Map"], ["cams", "Cameras"], ["free", "Free"]], this.camMode, (v) => this.ev.view(v as CamMode));
+    const views: [string, string][] = [["chase", "Follow"], ["map", "Map"], ["free", "Free"]];
+    if (!this.sparsePreview) views.splice(2, 0, ["cams", "Cameras"]);
+    seg(section("View"), views, this.camMode, (v) => this.ev.view(v as CamMode));
     seg(section("Colour"), [["natural", "Natural"], ["camera", "Camera"]], this.colourMode, (v) => this.ev.colour(v as "natural" | "camera"));
     const ps = section("Paint");
+    ps.hidden = this.sparsePreview;
     const sw = el("div", "mn-paint");
     for (const p of PAINTS) {
       const b = el("button", "", "") as HTMLButtonElement;
@@ -447,6 +451,15 @@ export class Hud {
   setStatus(text: string) {
     this.status.textContent = text;
     this.status.classList.toggle("show", !!text);
+  }
+
+  setSparsePreview(on: boolean) {
+    this.sparsePreview = on;
+    this.root.classList.toggle("sparse-preview", on);
+    this.camBtn.style.display = on ? "none" : "";
+    this.nightBtn.style.display = on ? "none" : "";
+    this.renderMenu();
+    this.renderTitles();
   }
   setLoading(text: string | null) {
     this.loading.textContent = text ?? "";

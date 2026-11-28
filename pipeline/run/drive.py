@@ -125,6 +125,17 @@ def read(p):
     return json.loads(Path(p).read_text())
 
 
+def require_calibration_bundle(home=HOME):
+    if not (home / "calib/rig.json").is_file():
+        raise ValueError(
+            "calibration requires a rig derived for this vehicle at "
+            f"{home / 'calib/rig.json'} and its body masks in calib/masks; "
+            "inventory and ingest do not establish camera calibration. "
+            "See pipeline/calib/README.md and adapt its footage selection and "
+            "vehicle priors; do not substitute the author's Model 3 rig."
+        )
+
+
 def stamp():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(
         timespec="milliseconds"
@@ -476,7 +487,7 @@ def run(a):
     stages = PREVIEW + (FULL if a.quality == "full" else [])
     py = HOME / ".venv/bin/python"
     if not py.exists():
-        raise ValueError(f"Studio installation not found: {py}")
+        raise ValueError(f"project Python environment not found: {py}")
     for k in [a.start, a.only]:
         if k and k not in stages:
             raise ValueError(f"{k} not in {a.quality}: {', '.join(stages)}")
@@ -508,8 +519,9 @@ def run(a):
         rec = m.setdefault("stages", {})
         dump(p, m)
         for n in ("pipeline", ".venv", "envs", "third_party"):
-            if not (root / n).exists():
-                (root / n).symlink_to(HOME / n, target_is_directory=True)
+            target = root / n
+            if not target.exists() and not target.is_symlink():
+                target.symlink_to(HOME / n, target_is_directory=True)
         env = dict(
             os.environ,
             RS=str(root),
@@ -542,12 +554,15 @@ def run(a):
             code = sources(k)
             inputs = {"preceding_outputs": upstream, "raw_inventory": raw}
             if k in ("inventory", "calibration"):
-                inputs["installed_rig"] = sig(HOME / "calib/rig.json")
+                rig_path = HOME / "calib/rig.json"
+                inputs["installed_rig"] = sig(rig_path) if rig_path.exists() else None
             if k == "calibration":
-                inputs["installed_masks"] = sig(HOME / "calib/masks")
+                masks_path = HOME / "calib/masks"
+                inputs["installed_masks"] = sig(masks_path) if masks_path.exists() else None
                 inputs["rig_mode"] = a.rig
                 if a.rig != "stored":
-                    inputs["rig_ba"] = sig(HOME / "work/calib/build/rig_ba")
+                    solver_path = HOME / "work/calib/build/rig_ba"
+                    inputs["rig_ba"] = sig(solver_path) if solver_path.exists() else None
                     inputs["gross_baseline_sha256"] = hashlib.sha256(
                         (HERE / "rig-baseline.json").read_bytes()
                     ).hexdigest()
@@ -644,6 +659,9 @@ def run(a):
                     rec[later]["status"] = "stale"
             start = None
             try:
+                if k == "calibration":
+                    # Missing calibration needs no GPU/CPU lease or queue wait.
+                    require_calibration_bundle()
                 # inventory and sparse sequential clip decoding use no GPU. All other
                 # expensive stages (including CPU Ceres) share the installation lock.
                 lease = (

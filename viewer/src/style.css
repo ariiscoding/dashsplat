@@ -24,6 +24,14 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 
 .hud { position: absolute; inset: 0; pointer-events: none; font-weight: 650; }
 .hud > * { pointer-events: auto; }
+/* A sparse camera reconstruction does not establish vehicle state, road surfaces,
+   weather, battery, navigation or a factory rig. Keep its playback controls. */
+.hud.sparse-preview > .tl,
+.hud.sparse-preview > .nav,
+.hud.sparse-preview > .tr,
+.hud.sparse-preview > .trip,
+.hud.sparse-preview .lock,
+.hud.sparse-preview .legend { display: none; }
 /* very soft darkening behind the white text so it holds on a bright sky, as on the car's daytime screen: a wide
    pool behind the top-left block (speed, Self-Driving, streak, limit), a smaller one behind the clock and badge,
    and a faint band along the top; at most a third darker right behind the text, nothing in the middle */

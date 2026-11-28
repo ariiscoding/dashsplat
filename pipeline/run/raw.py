@@ -2,6 +2,7 @@
 
 import collections
 import json
+import math
 from pathlib import Path
 
 import av
@@ -20,7 +21,17 @@ def write(path, obj):
 
 
 def inventory(source, bounds, rig_path):
-    rig = json.loads(Path(rig_path).read_text())["cameras"]
+    # Raw compatibility is independent of calibration. These are recorded HW4
+    # image sizes, not lens parameters, mounts or a substitute calibrated rig.
+    rig_path = Path(rig_path)
+    rig = json.loads(rig_path.read_text())["cameras"] if rig_path.is_file() else None
+    if rig is not None and set(rig) != set(CAMS):
+        raise ValueError("installed rig must contain exactly the six supported cameras")
+    sizes = {
+        c: (rig[c]["width"], rig[c]["height"])
+        if rig is not None else ((2896, 1876) if c == "front" else (1448, 938))
+        for c in CAMS
+    }
     groups = {}
     for p in sorted(Path(source).rglob("*.mp4")):
         name, sep, c = p.stem.rpartition("-")
@@ -37,6 +48,7 @@ def inventory(source, bounds, rig_path):
     if clock and (clock['version'] != 1 or bounds != clock['window'] or set(groups) != set(clock['native_ids'])):
         raise ValueError("window clock must match the requested slice and raw groups")
     counts = collections.Counter()
+    telemetry_counts = collections.Counter()
     info, seqs, speeds, span, seconds = [], [], [], 0, 0.0
     for name, paths in sorted(groups.items()):
         if set(paths) != set(CAMS):
@@ -46,8 +58,12 @@ def inventory(source, bounds, rig_path):
         starts = dict(counts)
         for c in CAMS:
             with av.open(paths[c]) as f:
+                if not f.streams.video:
+                    raise ValueError(f"no video stream: {name} {c}")
                 st = f.streams.video[0]
-                if (st.width, st.height) != (rig[c]["width"], rig[c]["height"]):
+                if st.codec_context.name != "h264":
+                    raise ValueError(f"unsupported codec: {name} {c}; unencrypted H.264 required")
+                if (st.width, st.height) != sizes[c]:
                     raise ValueError(
                         f"incompatible rig/resolution: {name} {c}: {st.width}x{st.height}"
                     )
@@ -61,13 +77,9 @@ def inventory(source, bounds, rig_path):
                     if not picture:
                         continue
                     counts[c] += 1
-                    if (
-                        c == "front"
-                        and sei
-                        and "seq" in sei
-                        and "speed" in sei
-                        and "lat" in sei
-                    ):
+                    required = ("seq", "speed", "lat", "lon", "heading")
+                    if (sei and pkt.pts is not None
+                        and all(k in sei and math.isfinite(sei[k]) for k in required)):
                         rec = (
                             int(sei["seq"]),
                             float(pkt.pts * st.time_base),
@@ -75,12 +87,18 @@ def inventory(source, bounds, rig_path):
                         )
                         if first is None:
                             first = rec
+                        if last is not None and (rec[0] <= last[0] or rec[1] <= last[1]):
+                            raise ValueError(f"non-increasing Tesla SEI clock: {name} {c}")
                         last = rec
-                        seqs.append(rec[0])
-                        speeds.append(rec[2])
+                        telemetry_counts[c] += 1
+                        if c == "front":
+                            seqs.append(rec[0])
+                            speeds.append(rec[2])
+                if first is None or last[1] <= first[1]:
+                    raise ValueError(f"no usable Tesla SEI clock: {name} {c}")
+                if not 10 <= (last[0] - first[0]) / (last[1] - first[1]) <= 70:
+                    raise ValueError(f"invalid Tesla SEI clock rate: {name} {c}")
                 if c == "front":
-                    if first is None or last[1] <= first[1]:
-                        raise ValueError(f"no usable Tesla SEI clock: {name}")
                     span += last[0] - first[0]
                     seconds += last[1] - first[1]
                     seq_range = [first[0], last[0]]
@@ -150,6 +168,9 @@ def inventory(source, bounds, rig_path):
             seq0=zero,
             fps=fps,
             counts=dict(counts),
+            telemetry_counts=dict(telemetry_counts),
+            sizes={c: list(size) for c, size in sizes.items()},
+            calibration_available=rig is not None,
             duration_s=float(t[-1]),
             stationary=stops,
             moving=spans,
