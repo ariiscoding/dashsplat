@@ -119,3 +119,11 @@ test("load uses local assets, reports HTTP failures and refuses redirects", asyn
   await assert.rejects(ObservedSurface.load(spec("redirect.ply"), "/scene/", page), /fetch failed/);
   assert.deepEqual(requests, ["/scene/surface.ply", "/scene/missing.ply", "/scene/redirect.ply"]);
 });
+
+
+test("double precision PLY attributes are converted for WebGL upload", () => {
+  const geometry = parseSurface(buffer(trianglePly().replaceAll("property float", "property double")));
+  assert.ok(geometry.getAttribute("position").array instanceof Float32Array);
+  assert.equal(geometry.getAttribute("position").getX(1), 1);
+  geometry.dispose();
+});

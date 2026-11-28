@@ -1178,6 +1178,7 @@ class App {
       pending: (this.tiles?.stats.loading ?? 0) + (this.tiles?.stats.queued ?? 0),
       surface: { loading: this.surfaceLoading, error: this.surfaceError,
         triangles: this.surface?.triangles ?? 0, vertices: this.surface?.vertices ?? 0,
+        nodes: this.surface?.nodes ?? 0, renderedNodes: this.surface?.renderedNodes ?? 0,
         renderedFrames: this.surface?.renderedFrames ?? 0 },
       T: this.T,
       fog: this.fogColor.getHexString(),

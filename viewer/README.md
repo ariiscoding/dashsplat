@@ -78,6 +78,15 @@ colors, without synthetic ground, a vehicle rig, or image overlays. The local sc
 required; external URLs and redirects are rejected. Missing or malformed surfaces display an error.
 Mesh loading, orbiting and successful recording do not validate the estimated depth, poses or hidden surfaces.
 
+For embedded photo textures, use `"surface": { "file": "surface.glb", "format": "glb", "colorSpace": "srgb" }`.
+The GLB must contain static opaque triangles, with all buffers and PNG/JPEG images in its binary chunk.
+URI resources (including data URIs), external decoders, animation and transparent materials are rejected.
+`KHR_materials_unlit` and `KHR_texture_transform` are supported. Node transforms, UVs and texture samplers
+are preserved. Base-color textures follow glTF's sRGB convention; its vertex colors and material factors
+remain linear. The viewer renders the materials unlit without adding lights or a second color conversion.
+Missing texture decodes fail explicitly. Capture waits for a mesh draw; that confirms rendering, not image
+coverage or reconstruction quality.
+
 The default scene is the newest `stitched-opt-vN`, its movers edition when there is one (`stitched-opt-v5-movers-v1`),
 with the textured ground on and photo layers off, starting at 109 s; then the newest `*live*` scene that has tiles,
 then `*stitch*`, then any with tiles.

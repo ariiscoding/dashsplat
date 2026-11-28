@@ -107,7 +107,9 @@ INIT = r"""async page => {
         const sorted = !s.splats || !sp.__recordWrapped || sp.__recordSortedAt > after;
         const renderedSurface = stats.surface?.triangles > 0 && stats.surface?.renderedFrames > renderedBefore;
         const geometry = renderedSurface || stats.drawn > 0;
-        const ready = !(s.tiles || s.unfaded || s.atlas || s.movers || s.gen || s.env || s.surface) && s.kit && sorted && geometry;
+        // An opaque mesh does not start Spark's splat depth sort. Its own render
+        // callback is the readiness evidence, even if Spark's sorter is wrapped.
+        const ready = !(s.tiles || s.unfaded || s.atlas || s.movers || s.gen || s.env || s.surface) && s.kit && (renderedSurface || sorted) && geometry;
         stable = ready ? stable + 1 : 0;
         if (stable >= 3) return;
       }
