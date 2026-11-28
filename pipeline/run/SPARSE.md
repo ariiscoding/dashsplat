@@ -219,3 +219,27 @@ visual comparison before it is useful. A separately reconstructed observed
 triangle mesh may instead be selected with the viewer's `map.surface` contract;
 see [viewer documentation](../../viewer/README.md). Local MP4 capture is available
 through `tools/capture_preview.py`, and does not itself validate the geometry.
+
+
+### Preserve a measured fixed-rig scale
+
+The default sparse export estimates a scale from telemetry. For a reconstruction
+whose scale is already constrained by a fixed camera rig, use
+`--scale-mode preserve-rig --rig-scale-provenance "$PRIVATE_RECEIPT"` with
+`sparse_export.py`. This applies scale **1**, retains the telemetry scale estimate
+only as a diagnostic, and keeps metric accuracy explicitly unvalidated. Camera
+path orientation and origin still change for display. It is a sparse preview,
+not proof of a calibrated six-camera vehicle or complete road geometry.
+
+The private receipt must contain `format: "dashsplat-fixed-rig-scale-v1"`,
+`units: "meters"`, `fit_telemetry_used: false`, a nonempty
+`fixed_rig_scale_source` describing how the **upstream rig** got metre units,
+`fixed_rig_sha256`, and `model_sha256`: SHA-256 hashes for all five binary files
+`cameras.bin`, `images.bin`, `points3D.bin`, `rigs.bin`, and `frames.bin`.
+`fit_telemetry_used` refers to this reconstruction's optimization, not the rig's
+upstream calibration. The exporter validates all model hashes. The declaration
+records provenance; it does not itself validate the baseline or sensor timing.
+
+`stereo_preview.py` accepts these preserved units, verifies the same model
+hashes, and rejects a reference path that rescales the model. All other stereo
+mask, geometry-quality and private-output requirements remain in force.

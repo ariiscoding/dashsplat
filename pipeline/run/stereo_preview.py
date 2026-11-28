@@ -6,6 +6,7 @@ must remain in an explicitly private directory outside the source checkout.
 """
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -182,8 +183,17 @@ def run(model_dir, images, sparse_scene, output, camera_name="left_pillar", diag
     scene = Path(sparse_scene)
     drive = json.loads((scene / "drive.json").read_text())
     provenance = json.loads((scene / "provenance.json").read_text())
-    if not provenance["scale_status"].startswith("telemetry"):
-        raise ValueError("stereo depth filtering requires a telemetry-scaled reference scene")
+    preserved_rig = (provenance.get("scale_mode") == "preserve-rig"
+                     and provenance.get("scale_applied") == 1.0
+                     and isinstance(provenance.get("rig_scale"), dict)
+                     and provenance["rig_scale"].get("units") == "meters")
+    if not provenance["scale_status"].startswith("telemetry") and not preserved_rig:
+        raise ValueError("stereo depth filtering requires telemetry-scaled or explicitly preserved fixed-rig metre units")
+    if preserved_rig:
+        expected = provenance["rig_scale"].get("model_sha256", {})
+        for name in ("cameras.bin", "images.bin", "points3D.bin", "rigs.bin", "frames.bin"):
+            if hashlib.sha256((Path(model_dir) / name).read_bytes()).hexdigest() != expected.get(name):
+                raise ValueError("stereo model differs from the fixed-rig scale receipt")
     reference = provenance["reference_camera"]
     frames = sorted([im for im in model.images.values() if im.has_pose and im.name.startswith(reference + "/")], key=lambda im: im.name)
     path = np.column_stack([drive[k] for k in ["x", "y", "z"]])
@@ -203,6 +213,8 @@ def run(model_dir, images, sparse_scene, output, camera_name="left_pillar", diag
     rotate, scale, offset, residual = similarity([im.projection_center() for im in frames], path)
     if residual > 1e-5 or not np.isfinite(scale) or scale <= 0:
         raise ValueError("reference scene does not share the fitted reconstruction geometry")
+    if preserved_rig and abs(scale - 1.0) > 1e-7:
+        raise ValueError("preserved fixed-rig reference must not rescale the reconstruction")
     selected = sorted([im for im in model.images.values() if im.has_pose and im.name.startswith(camera_name + "/")], key=lambda im: im.name)
     xyz, rgb, report = [], [], []
     cv2.setNumThreads(1)

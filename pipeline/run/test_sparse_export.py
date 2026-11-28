@@ -1,14 +1,16 @@
 """Synthetic export checks: geometry, privacy boundary and native viewer contract."""
 
 import json
+import hashlib
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
-from pipeline.run.sparse_export import export_scene
+from pipeline.run.sparse_export import export_scene, fixed_rig_scale_receipt
 
 
 class SparseExportTests(unittest.TestCase):
@@ -61,6 +63,52 @@ class SparseExportTests(unittest.TestCase):
             self.assertTrue(np.isfinite(np.frombuffer(data, dtype="<f4")).all())
         with self.assertRaises(FileExistsError):
             export_scene(self.reconstruction, self.drive, self.times, out)
+
+    def test_preserved_rig_units_do_not_apply_telemetry_scale(self):
+        declaration = dict(units="meters", accuracy_validated=False,
+                           fixed_rig_scale_source="independent training measurement")
+        out = self.root / "preserved"
+        with patch("pipeline.run.sparse_export.fixed_rig_scale_receipt", return_value=declaration):
+            result = export_scene(self.reconstruction, self.drive, self.times, out,
+                                  scale_mode="preserve-rig", rig_scale_provenance="receipt.json")
+        drive = json.loads((out / "drive.json").read_text())
+        self.assertEqual(result["scale_applied"], 1.)
+        self.assertEqual(result["telemetry_diagnostic_scale"], 2.)
+        self.assertAlmostEqual(drive["x"][-1], 36.)
+        self.assertFalse(result["calibrated_vehicle_rig"])
+        self.assertFalse(result["rig_scale"]["accuracy_validated"])
+
+    def test_rig_scale_receipt_binds_all_model_files_and_retains_scale_origin(self):
+        model = self.root / "model"
+        model.mkdir()
+        names = ("cameras.bin", "images.bin", "points3D.bin", "rigs.bin", "frames.bin")
+        for name in names:
+            (model / name).write_bytes(name.encode())
+        declaration = dict(format="dashsplat-fixed-rig-scale-v1", units="meters",
+                           fit_telemetry_used=False, fixed_rig_sha256="a" * 64,
+                           fixed_rig_scale_source="separate training telemetry",
+                           model_sha256={name: hashlib.sha256((model / name).read_bytes()).hexdigest()
+                                         for name in names})
+        receipt = self.root / "receipt.json"
+        receipt.write_text(json.dumps(declaration))
+        result = fixed_rig_scale_receipt(model, receipt)
+        self.assertEqual(result["fixed_rig_scale_source"], declaration["fixed_rig_scale_source"])
+        self.assertFalse(result["accuracy_validated"])
+        (model / "rigs.bin").write_bytes(b"different fixed camera mount")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            fixed_rig_scale_receipt(model, receipt)
+        declaration["fit_telemetry_used"] = True
+        receipt.write_text(json.dumps(declaration))
+        with self.assertRaisesRegex(ValueError, "without fit telemetry"):
+            fixed_rig_scale_receipt(model, receipt)
+
+    def test_preserved_scale_fails_closed_without_provenance(self):
+        with self.assertRaisesRegex(ValueError, "private rig-scale receipt"):
+            export_scene(self.reconstruction, self.drive, self.times, self.root / "missing",
+                         scale_mode="preserve-rig")
+        with self.assertRaisesRegex(ValueError, "requires preserve-rig"):
+            export_scene(self.reconstruction, self.drive, self.times, self.root / "ambiguous",
+                         rig_scale_provenance="receipt.json")
 
     def test_output_symlink_cannot_put_private_scene_in_checkout(self):
         link = self.root / "checkout"
