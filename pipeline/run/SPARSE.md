@@ -150,12 +150,25 @@ non-collinear camera path to recover exactly the same display transform.
 ```
 
 Use the selected model number from the reconstruction report; `0` above is only
-an example. This path currently supports a shared `SIMPLE_RADIAL` lens model.
+an example. This path supports a shared `SIMPLE_RADIAL` or `RADIAL_FISHEYE` lens
+model. Fisheye pairs use angular-distortion rectification with the fitted lens
+parameters, rather than treating them as ordinary radial pinhole distortion.
 It rejects non-horizontal rectified baselines, invalid disparities, left/right
 disagreement over one pixel, large brightness disagreement, out-of-image samples,
 depths outside 2–90 estimated metres, and triangulation angles below 1.5 degrees.
 It then thins points into 15 cm voxels. Synthetic tests check both baseline signs,
 known-plane depth, and reconstruction-to-viewer alignment.
+
+Optional `--masks /private/path/to/allow-masks` excludes pixels in both source
+images before accepting stereo points. For image `left_pillar/000001.jpg`, supply
+`left_pillar/000001.jpg.png` under that directory: a single-channel uint8 PNG at
+the exact original image dimensions, with 255 allowing a pixel and 0 excluding
+it. Missing, resized, nonbinary or color masks fail explicitly. The exporter
+rejects rectification interpolation footprints and 5×5 matching blocks that
+touch excluded pixels. Pair reports record the rejected sample count. Mask
+generation is separate: conservative movable-class and ego-body masks are useful,
+but a semantic allow mask does not prove that a surviving surface is stationary.
+It also cannot repair camera poses fitted to contaminated feature tracks.
 
 These checks do not establish scene accuracy. Temporal stereo assumes static
 surfaces; moving objects and repeated patterns may still be incorrect. Its scale

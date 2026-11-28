@@ -46,9 +46,63 @@ def pinhole(camera):
     return np.array([[f, 0, cx], [0, f, cy], [0, 0, 1.]]), np.array([k, 0, 0, 0, 0.])
 
 
-def stereo_pair(a, b, camera, image_root, metric_scale):
+def rectify_pair(camera, rotation, translation, size):
+    """Use the fitted lens family without approximating a fisheye as pinhole."""
+    translation = np.ascontiguousarray(translation.reshape(3, 1))
+    rotation = np.ascontiguousarray(rotation)
+    if camera.model_name == "RADIAL_FISHEYE":
+        f, cx, cy, k1, k2 = camera.params
+        k = np.array([[f, 0, cx], [0, f, cy], [0, 0, 1.]])
+        # COLMAP RADIAL_FISHEYE and OpenCV fisheye share the angular
+        # polynomial; the two absent higher-order coefficients are zero.
+        distortion = np.array([k1, k2, 0., 0.])
+        ra, rb, ka, kb, q = cv2.fisheye.stereoRectify(
+            k, distortion, k, distortion, size, rotation, translation,
+            flags=cv2.fisheye.CALIB_ZERO_DISPARITY, newImageSize=size,
+            balance=0.15, fov_scale=1.)
+        make_maps = cv2.fisheye.initUndistortRectifyMap
+    else:
+        k, distortion = pinhole(camera)
+        ra, rb, ka, kb, q, _, _ = cv2.stereoRectify(
+            k, distortion, k, distortion, size, rotation, translation,
+            flags=cv2.CALIB_ZERO_DISPARITY, alpha=0)
+        make_maps = cv2.initUndistortRectifyMap
+    maps = [make_maps(k, distortion, r, kk[:, :3], size, cv2.CV_32FC1)
+            for r, kk in [(ra, ka), (rb, kb)]]
+    return ra, rb, ka, kb, q, maps
+
+
+def load_allow_mask(root, name, shape):
+    """Read an explicit original-pixel allow mask; missing/misaligned masks fail."""
+    root = Path(root).resolve()
+    relative = Path(name + ".png")
+    path = (root / relative).resolve()
+    if relative.is_absolute() or ".." in relative.parts or root not in path.parents:
+        raise ValueError("mask image name must stay inside the mask directory")
+    if not path.is_file():
+        raise ValueError("missing selected stereo allow mask")
+    mask = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if mask is None or mask.dtype != np.uint8 or mask.shape != shape:
+        raise ValueError("stereo allow mask must be single-channel uint8 at original image dimensions")
+    if not np.all((mask == 0) | (mask == 255)):
+        raise ValueError("stereo allow mask must contain only 0 and 255")
+    return mask
+
+
+def rectified_allow_mask(mask, maps):
+    # Reject interpolation footprints touching excluded source pixels, then the
+    # full 5x5 matching block around each rectified sample. These margins do not
+    # turn a semantic prediction into proof that the remaining surface is static.
+    mask = cv2.erode(mask, np.ones((3, 3), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    warped = cv2.remap(mask.astype(np.float32), *maps, cv2.INTER_LINEAR,
+                       borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    safe = (warped >= 255).astype(np.uint8)
+    return cv2.erode(safe, np.ones((5, 5), np.uint8),
+                     borderType=cv2.BORDER_CONSTANT, borderValue=0).astype(bool)
+
+
+def stereo_pair(a, b, camera, image_root, metric_scale, masks=None):
     """Triangulate a rectified pair; retain left/right and appearance consistency."""
-    k, distortion = pinhole(camera)
     first = cv2.imread(str(image_root / a.name))
     second = cv2.imread(str(image_root / b.name))
     if first is None or second is None:
@@ -56,17 +110,13 @@ def stereo_pair(a, b, camera, image_root, metric_scale):
     height, width = first.shape[:2]
     if second.shape != first.shape or (width, height) != (camera.width, camera.height):
         raise ValueError("stereo images do not match fitted camera dimensions")
+    allow_masks = None if masks is None else [load_allow_mask(masks, im.name, (height, width)) for im in (a, b)]
     pa, pb = a.cam_from_world().matrix(), b.cam_from_world().matrix()
     rotation = pb[:, :3] @ pa[:, :3].T
     translation = pb[:, 3] - rotation @ pa[:, 3]
-    ra, rb, ka, kb, q, _, _ = cv2.stereoRectify(
-        k, distortion, k, distortion, (width, height), np.ascontiguousarray(rotation),
-        np.ascontiguousarray(translation.reshape(3, 1)),
-        flags=cv2.CALIB_ZERO_DISPARITY, alpha=0)
+    ra, rb, ka, kb, q, maps = rectify_pair(camera, rotation, translation, (width, height))
     if abs(kb[1, 3]) > abs(kb[0, 3]) or abs(kb[0, 3]) < 1e-9:
         return np.empty((0, 3)), np.empty((0, 3), dtype=np.uint8), dict(skipped="vertical baseline")
-    maps = [cv2.initUndistortRectifyMap(k, distortion, r, kk[:, :3],
-             (width, height), cv2.CV_32FC1) for r, kk in [(ra, ka), (rb, kb)]]
     left = cv2.remap(first, *maps[0], cv2.INTER_LINEAR)
     right = cv2.remap(second, *maps[1], cv2.INTER_LINEAR)
     gl, gr = [cv2.cvtColor(im, cv2.COLOR_BGR2GRAY) for im in (left, right)]
@@ -94,6 +144,13 @@ def stereo_pair(a, b, camera, image_root, metric_scale):
     valid &= (maps[0][1] > 8) & (maps[0][1] < height - 8)
     valid &= (maps[1][0][yy, safe] > 8) & (maps[1][0][yy, safe] < width - 8)
     valid &= (maps[1][1][yy, safe] > 8) & (maps[1][1][yy, safe] < height - 8)
+    mask_report = {}
+    if allow_masks is not None:
+        allowed_a, allowed_b = [rectified_allow_mask(mask, remap) for mask, remap in zip(allow_masks, maps)]
+        allowed = allowed_a & allowed_b[yy, safe]
+        mask_report = dict(masked_consistent_samples=int(np.count_nonzero(valid & ~allowed)),
+                           allowed_fraction_a=float(allowed_a.mean()), allowed_fraction_b=float(allowed_b.mean()))
+        valid &= allowed
     rectified = cv2.reprojectImageTo3D(dl, q)
     depth = rectified[:, :, 2] * metric_scale
     valid &= np.isfinite(rectified).all(axis=2) & (depth > 2) & (depth < 90)
@@ -111,10 +168,10 @@ def stereo_pair(a, b, camera, image_root, metric_scale):
     keep = angle >= np.deg2rad(1.5)
     errors = lr[valid][keep]
     return world[keep], rgb[keep], dict(points=int(keep.sum()),
-        median_lr_error_px=float(np.median(errors)) if len(errors) else None)
+        median_lr_error_px=float(np.median(errors)) if len(errors) else None, **mask_report)
 
 
-def run(model_dir, images, sparse_scene, output, camera_name="left_pillar", diagnostic=False):
+def run(model_dir, images, sparse_scene, output, camera_name="left_pillar", diagnostic=False, masks=None):
     output = Path(output).expanduser().resolve()
     checkout = Path(__file__).resolve().parents[2]
     if output == checkout or checkout in output.parents:
@@ -154,7 +211,7 @@ def run(model_dir, images, sparse_scene, output, camera_name="left_pillar", diag
             continue
         if a.camera_id != b.camera_id:
             raise ValueError("temporal stereo pair must share one fitted camera")
-        points, colors, detail = stereo_pair(a, b, model.cameras[a.camera_id], Path(images), scale)
+        points, colors, detail = stereo_pair(a, b, model.cameras[a.camera_id], Path(images), scale, masks=masks)
         report.append(detail)
         if len(points):
             xyz.append(points @ rotate.T * scale + offset)
@@ -170,6 +227,7 @@ def run(model_dir, images, sparse_scene, output, camera_name="left_pillar", diag
     if len(xyz) < 100:
         raise ValueError("fewer than 100 consistent stereo points survived")
     output.mkdir(parents=True, exist_ok=True, mode=0o700)
+    output.chmod(0o700)
     (output / "tiles").mkdir(mode=0o700)
     _write_json(output / "drive.json", drive)
     tiles = []
@@ -189,6 +247,7 @@ def run(model_dir, images, sparse_scene, output, camera_name="left_pillar", diag
     summary = dict(provenance, quality=quality,
         representation="filtered temporal stereo points from experimental SfM poses",
         stereo_camera=camera_name, points=len(xyz), tiles=len(tiles), stereo_pairs=report,
+        explicit_allow_masks=masks is not None,
         limitations=provenance["limitations"] + ["Temporal stereo assumes static surfaces; moving objects and repeated patterns can remain wrong", "No independent geometric accuracy validation"])
     _write_json(output / "provenance.json", summary)
     return dict(points=len(xyz), pairs=len(report), tiles=len(tiles), alignment_residual=residual)
@@ -202,6 +261,7 @@ if __name__ == "__main__":
     parser.add_argument("--out", required=True)
     parser.add_argument("--camera", default="left_pillar")
     parser.add_argument("--diagnostic", action="store_true", help="export failed geometry with explicit quality flags")
+    parser.add_argument("--masks", help="original-pixel binary allow masks at <root>/<image-name>.png; 255 allows, 0 excludes")
     a = parser.parse_args()
     os.umask(0o077)
-    print(json.dumps(run(a.model, a.images, a.sparse_scene, a.out, a.camera, diagnostic=a.diagnostic)))
+    print(json.dumps(run(a.model, a.images, a.sparse_scene, a.out, a.camera, diagnostic=a.diagnostic, masks=a.masks)))
