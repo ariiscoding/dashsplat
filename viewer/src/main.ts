@@ -21,7 +21,7 @@ import { VEHICLE_OCCLUSION, VehicleKit } from "./render/vehicles";
 import { applyPath, parsePath, type CamPath } from "./camera/paths";
 import { Director } from "./render/director";
 import { CameraController, type CamMode } from "./camera/controller";
-import { validateInspectionCamera } from "./camera/inspection";
+import { inspectionViewport, validateInspectionCamera } from "./camera/inspection";
 import { chaseInputs, placeChase } from "./camera/chasePose";
 import { Hud, type SceneEntry, type StreetEntry } from "./ui/hud";
 
@@ -351,11 +351,17 @@ class App {
     this.ctl.setOrbit(a || 0, e || 0, z || 1);
   }
   private needsResize = true;
+  private viewAspect = 1;
   private applySize() {
     this.needsResize = false;
-    const w = this.root.clientWidth, h = this.root.clientHeight;
+    const aspect = this.ctl.inspectionAspect;
+    const box = inspectionViewport(Math.max(1, this.root.clientWidth), Math.max(1, this.root.clientHeight), aspect);
+    this.viewAspect = box.width / box.height;
+    this.root.classList.toggle("inspection-frame", aspect !== null);
+    Object.assign(this.renderer.domElement.style, { left: `${box.left}px`, top: `${box.top}px`,
+      right: "auto", bottom: "auto", width: `${box.width}px`, height: `${box.height}px` });
     this.renderer.setPixelRatio(this.scale);
-    this.renderer.setSize(w, h, false);
+    this.renderer.setSize(box.width, box.height, false);
   }
 
   private onKey(e: KeyboardEvent) {
@@ -401,6 +407,7 @@ class App {
   }
 
   private onCamMode(m: CamMode) {
+    this.resize();
     if (m === "cams" && !this.rigCams.length) {
       this.ctl.setMode("chase");
       return;
@@ -507,6 +514,7 @@ class App {
     this.drive = drive;
     this.sparsePreview = sparsePreview;
     this.ctl.setInspectionCamera(inspection);
+    this.resize();
     this.hud.setSparsePreview(this.sparsePreview, !!inspection);
     if (inspection && (!params.has("cam") || params.get("cam") === "inspect")) this.ctl.setMode("inspect");
     // Selecting a new inspection pivot resets the interactive orbit. Reapply an
@@ -784,7 +792,7 @@ class App {
     else this.carDz *= Math.max(0, 1 - dt / 0.3);
     this.car.update(this.carDz ? { ...st, z: st.z + this.carDz } : st, this.night, dt);
     // the chase pose is a function of drive time alone (smoothed heading, height and speed; see chasePose.ts)
-    this.ctl.update(dt, st, this.rigCams, this.root.clientWidth / Math.max(1, this.root.clientHeight), chaseInputs(drive, this.T, st));
+    this.ctl.update(dt, st, this.rigCams, this.viewAspect, chaseInputs(drive, this.T, st));
     const cam = this.ctl.camera;
     // a scripted camera path overrides the interactive one (and says where to stream)
     const pathFocus = this.camPath && this.ctl.mode === "chase" ? applyPath(this.camPath, cam, this.T, chaseInputs(drive, this.T, st), this.root.clientWidth / Math.max(1, this.root.clientHeight)) : null;

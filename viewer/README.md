@@ -97,6 +97,18 @@ chase camera, and scenes without this metadata keep their previous behavior. The
 the inspection target when one is declared. This camera describes a useful view, not a vehicle pose
 or evidence of reconstruction quality.
 
+An exact source view may additionally declare `cameraQuaternion` as a camera-to-world quaternion
+`[x, y, z, w]` and `projection` with `width`, `height`, `fx`, `fy`, `cx`, `cy`, `near`, and `far`.
+Projection coordinates use image edges, so the first pixel center is `(0.5, 0.5)`; convert intrinsics
+defined at integer pixel centers before writing this metadata. Positive focal lengths and ordered,
+positive clipping planes are required. The quaternion preserves the optical-axis offset from the
+inspection pivot while dragging or zooming. Without it, the camera looks directly at the target.
+The projection supports off-center principal points and unequal horizontal/vertical focal lengths.
+Its complete source frame is contained in the viewport with dark margins as needed, rather than
+cropped or stretched when the window changes shape. Other camera modes and inspection scenes without
+this optional projection retain the existing full-window behavior. These fields describe rendering,
+not accepted calibration, metric scale, or scene accuracy; keep private camera values outside Git.
+
 The default scene is the newest `stitched-opt-vN`, its movers edition when there is one (`stitched-opt-v5-movers-v1`),
 with the textured ground on and photo layers off, starting at 109 s; then the newest `*live*` scene that has tiles,
 then `*stitch*`, then any with tiles.

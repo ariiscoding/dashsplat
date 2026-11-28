@@ -8,7 +8,7 @@ import * as THREE from "three";
 import type { DriveState } from "../scene/drive";
 import type { CamGeom } from "../scene/rig";
 import { CHASE, placeChase, type ChaseInputs } from "./chasePose";
-import { placeInspection, type InspectionCameraSpec } from "./inspection";
+import { applyInspectionProjection, placeInspection, type InspectionCameraSpec } from "./inspection";
 
 export { CHASE };
 
@@ -28,6 +28,10 @@ export class CameraController {
   private zoom = 1;
   private inspection: InspectionCameraSpec | null = null;
   get hasInspection() { return this.inspection !== null; }
+  get inspectionAspect() {
+    const p = this.mode === "inspect" ? this.inspection?.projection : null;
+    return p ? p.width / p.height : null;
+  }
   setInspectionCamera(spec: InspectionCameraSpec | null) {
     // Ordinary scenes never changed the current orbit when their drive loaded.
     // Keep that behavior, including ?orbit offsets applied before metadata arrives.
@@ -263,7 +267,10 @@ export class CameraController {
     }
     cam.near = this.mode === "map" ? Math.max(1, this.mapH * 0.05) : this.mode === "cams" ? 0.05 :
       this.mode === "inspect" ? Math.max(0.001, Math.min(0.05, cam.position.distanceTo(this.camTarget) * 0.01)) : 0.3;
-    cam.updateProjectionMatrix();
+    if (!applyInspectionProjection(cam, this.mode === "inspect" ? this.inspection : null)) {
+      cam.far = 5000;
+      cam.updateProjectionMatrix();
+    }
     cam.updateMatrixWorld();
   }
 
